@@ -44,3 +44,26 @@ assert display(owner, -0.05) == '2+000.000'
 owner.manifest['coordinate']['directionSign'] = -1
 assert display(owner, 0.05) == '2+000.000'
 print('PASS work parameters, start offset, increase/decrease, negative, rounding, reverse axis, missing metadata')
+
+parse = ReplayWindow.parse_line_mileage
+assert parse('1310+694.7') == parse('1310.6947 km')
+assert parse('-0+007.2') == -7.2
+for invalid in ('', 'nan', '1310+1000', 'hello', '1m'):
+    try:
+        parse(invalid)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(invalid)
+segment['lineMileage'].update(startKm=1310.6947, directionSign=1)
+owner.manifest['coordinate']['directionSign'] = 1
+targets = ReplayWindow.line_mileage_targets
+assert abs(targets(owner.manifest, parse('1310+695.7'))[0][1] - 0.95) < 1e-6
+segment['lineMileage']['directionSign'] = -1
+assert abs(targets(owner.manifest, parse('1310+693.7'))[0][1] - 0.95) < 1e-6
+assert targets(owner.manifest, parse('1400')) == []
+owner.manifest['mfl']['segments'].append(dict(segment, name='EX02'))
+assert len(targets(owner.manifest, parse('1310+693.7'))) == 2
+owner.manifest['coordinate']['directionSign'] = -1
+assert abs(targets(owner.manifest, parse('1310+693.7'))[0][1] + 0.95) < 1e-6
+print('PASS line jump parsing, inverse mapping, decreasing, overlap, outside range, reverse axis')

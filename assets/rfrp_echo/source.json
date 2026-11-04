@@ -1,0 +1,30 @@
+{
+  "source": "RFRP3.0/help/pathcolor.mht",
+  "gate_to_mime_part": {
+    "1": 4,
+    "2": 6,
+    "3": 9,
+    "4": 15,
+    "5": 11,
+    "6": 21,
+    "7": 5,
+    "8": 8,
+    "9": 10,
+    "10": 16,
+    "11": 12,
+    "12": 22,
+    "13": 13,
+    "14": 14,
+    "15": 23,
+    "19": 17,
+    "20": 18,
+    "21": 19,
+    "22": 20
+  },
+  "fallback_gates": [
+    16,
+    17,
+    18
+  ],
+  "processing": "Original RGB pixels; black background made transparent; empty margins cropped. No rotation or mirroring."
+}

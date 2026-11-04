@@ -17,6 +17,7 @@ from typing import Any, Optional
 import numpy as np
 
 from PyQt5.QtCore import (
+    QEvent,
     QSize,
     QMutex,
     QPoint,
@@ -54,6 +55,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QInputDialog,
     QListWidget,
     QLayout,
     QMainWindow,
@@ -759,6 +761,33 @@ def gate_marker_path(shape: str, size: float) -> QPainterPath:
     return path
 
 
+OFFICIAL_GATE_ICONS = frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                                 13, 14, 15, 19, 20, 21, 22})
+_OFFICIAL_GATE_PIXMAPS: dict[tuple[int, int, float], QPixmap] = {}
+
+
+def official_gate_pixmap(gate: int, size: float, ratio: float) -> Optional[QPixmap]:
+    if gate not in OFFICIAL_GATE_ICONS:
+        return None
+    ratio = max(1.0, float(ratio))
+    logical_size = max(6, round(float(size)))
+    key = (gate, logical_size, ratio)
+    if key not in _OFFICIAL_GATE_PIXMAPS:
+        root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        image = QPixmap(str(root / "assets" / "rfrp_echo" / f"gate_{gate}.png"))
+        if image.isNull():
+            return None
+        physical_size = max(1, round(logical_size * ratio))
+        image = image.scaled(physical_size, physical_size, Qt.KeepAspectRatio,
+                             Qt.SmoothTransformation)
+        image.setDevicePixelRatio(ratio)
+        # Bound the cache when marker size or monitor DPI changes repeatedly.
+        if len(_OFFICIAL_GATE_PIXMAPS) >= 512:
+            _OFFICIAL_GATE_PIXMAPS.clear()
+        _OFFICIAL_GATE_PIXMAPS[key] = image
+    return _OFFICIAL_GATE_PIXMAPS[key]
+
+
 def draw_gate_marker(
     painter: QPainter,
     x: float,
@@ -766,7 +795,16 @@ def draw_gate_marker(
     gate: int,
     size: float,
 ) -> None:
-    """Draw a legible, directional Gate marker with a dark halo."""
+    """Use the original RFRP symbol where its channel mapping is documented."""
+    device = painter.device()
+    ratio = device.devicePixelRatioF() if device is not None else 1.0
+    image = official_gate_pixmap(int(gate), size, ratio)
+    if image is not None:
+        # Original images already encode channel direction: do not rotate/flip.
+        width = image.width() / image.devicePixelRatioF()
+        height = image.height() / image.devicePixelRatioF()
+        painter.drawPixmap(QPointF(float(x) - width / 2, float(y) - height / 2), image)
+        return
     shape, _color, angle = gate_style(gate)
     size = max(6.0, float(size))
     path = gate_marker_path(shape, size)
@@ -2560,6 +2598,16 @@ class ReplayWindow(QMainWindow):
         self.mileage_source_combo.currentIndexChanged.connect(self.on_mileage_source_changed)
         control_layout.addWidget(QLabel("里程显示"), 9, 0)
         control_layout.addWidget(self.mileage_source_combo, 9, 1, 1, 3)
+        self.line_mileage_edit = QLineEdit()
+        self.line_mileage_edit.installEventFilter(self)
+        self.line_mileage_edit.setPlaceholderText("1310+694.7 或 1310.6947 km")
+        self.line_mileage_edit.setToolTip("公里+米，或直接输入公里数；回车跳转")
+        self.line_mileage_jump_button = QPushButton("线路跳转")
+        self.line_mileage_jump_button.setEnabled(False)
+        self.line_mileage_jump_button.clicked.connect(self.jump_to_line_mileage)
+        self.line_mileage_edit.returnPressed.connect(self.jump_to_line_mileage)
+        control_layout.addWidget(self.line_mileage_edit, 10, 0, 1, 3)
+        control_layout.addWidget(self.line_mileage_jump_button, 10, 3)
         side_layout.addWidget(control_group)
         filter_group = QGroupBox("\u8d85\u58f0\u7b5b\u9009")
         filter_layout = QVBoxLayout(filter_group)
@@ -3568,6 +3616,7 @@ class ReplayWindow(QMainWindow):
 
     def _data_control_widgets(self) -> tuple[QWidget, ...]:
         return (
+            self.line_mileage_jump_button,
             self.play_button,
             self.joint_button,
             self.ultrasound_joint_button,
@@ -3814,6 +3863,7 @@ class ReplayWindow(QMainWindow):
         )
 
     def on_ready(self, manifest: dict[str, Any]) -> None:
+        self.line_mileage_jump_button.setEnabled(True)
         self.choose_dataset_button.setEnabled(True)
         self.load_progress.setValue(950)
         self.load_progress.setFormat("正在读取首屏 95%")
@@ -5756,6 +5806,69 @@ class ReplayWindow(QMainWindow):
             button.setChecked(False)
         self.schedule_request()
 
+    @staticmethod
+    def parse_line_mileage(text: str) -> float:
+        """Return metres; bare decimal input is kilometres."""
+        text = re.sub(r"\s+", "", text).lower().replace("＋", "+")
+        match = re.fullmatch(r"([+-]?)(\d+)\+(\d+(?:\.\d+)?)", text)
+        if match:
+            sign, kilometers, meters = match.groups()
+            if float(meters) >= 1000:
+                raise ValueError("加号后的米数必须小于 1000")
+            return (-1 if sign == "-" else 1) * (int(kilometers) * 1000 + float(meters))
+        match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)(?:km|公里)?", text)
+        if not match:
+            raise ValueError("请输入 1310+694.7 或 1310.6947 km（纯数字按公里）")
+        result = float(match.group(1)) * 1000
+        if not math.isfinite(result):
+            raise ValueError("里程数值过大")
+        return result
+
+    @staticmethod
+    def line_mileage_targets(manifest: dict[str, Any], meters: float) -> list[tuple[str, float]]:
+        coordinate = manifest["coordinate"]
+        scale = float(coordinate["scaleMmPerUnit"]) / 1000
+        joint_units = float(manifest["joint"]["mflGlobalIndexUnits"])
+        targets = []
+        for segment in manifest["mfl"]["segments"]:
+            mileage = segment.get("lineMileage", {})
+            if not mileage.get("available"):
+                continue
+            delta = (meters - float(mileage["startKm"]) * 1000) * int(mileage["directionSign"])
+            length = (segment["globalEndUnits"] - segment["globalStartUnits"]) * scale
+            if -1e-6 <= delta <= length + 1e-6:
+                units = segment["globalStartUnits"] + clamp(delta, 0, length) / scale
+                x = (units - joint_units) * scale * int(coordinate["directionSign"])
+                targets.append((segment["name"], x))
+        return targets
+
+    def jump_to_line_mileage(self) -> None:
+        if not self.manifest:
+            return
+        try:
+            meters = self.parse_line_mileage(self.line_mileage_edit.text())
+        except ValueError as exc:
+            QMessageBox.warning(self, "线路里程", str(exc))
+            return
+        targets = self.line_mileage_targets(self.manifest, meters)
+        if not targets:
+            QMessageBox.information(self, "线路里程", "该里程不在已加载的线路里程范围内，或对应 EX 段缺少有效的 workparaminfo.dat。")
+            return
+        selected = 0
+        if len(targets) > 1:
+            labels = [name for name, _x in targets]
+            name, accepted = QInputDialog.getItem(self, "选择数据段", "多个 EX 段覆盖此里程，请选择：", labels, 0, False)
+            if not accepted:
+                return
+            selected = labels.index(name)
+        name, x = targets[selected]
+        if self.playing:
+            self.toggle_play()
+        self.mileage_source_combo.setCurrentIndex(1)
+        self.center_on(x)
+        self.set_cursor(x)
+        self.statusBar().showMessage(f"已跳转 {name} 线路里程；定位精度取决于里程标定", 8000)
+
     def format_display_mileage(self, value: float) -> str:
         """Map a shared coordinate back to the containing DAT segment's index."""
         if self.mileage_source_combo.currentData() != "dat" or not self.manifest:
@@ -6276,6 +6389,14 @@ class ReplayWindow(QMainWindow):
             )
         self.health_label.setText(message)
         self._set_operation_status(message)
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:
+        if watched is getattr(self, "line_mileage_edit", None) and event.type() == QEvent.ShortcutOverride:
+            # Let the editor receive Enter, digits and cursor keys before
+            # application-wide annotation/navigation shortcuts consume them.
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event: Any) -> None:
         if event.key() == Qt.Key_Space:
