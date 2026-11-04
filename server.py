@@ -207,6 +207,26 @@ def downsample_memmap_pair(
     return x, x_values, z_values
 
 
+def read_mfl_work_mileage(path: Path) -> dict[str, Any]:
+    """Read fixed-width UTF-8 work parameters without loading signal data."""
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(440)
+        if len(header) < 440:
+            raise ValueError("参数文件不足 440 字节")
+        start_km = float(header[40:90].split(b"\0", 1)[0].decode("ascii").strip())
+        if not math.isfinite(start_km):
+            raise ValueError("起始里程不是有限数值")
+        direction_text = header[420:440].split(b"\0", 1)[0].decode("utf-8").strip()
+        if direction_text not in ("增里程", "减里程"):
+            raise ValueError(f"未知里程方向：{direction_text}")
+        return {"available": True, "startKm": start_km,
+                "directionSign": 1 if direction_text == "增里程" else -1,
+                "source": "workparaminfo.dat"}
+    except (OSError, ValueError, UnicodeError) as exc:
+        return {"available": False, "error": str(exc)}
+
+
 @dataclass
 class MFLSegment:
     name: str
@@ -522,6 +542,7 @@ class MFLDataset:
                     "xStartM": float(min(x_start, x_end)),
                     "xEndM": float(max(x_start, x_end)),
                     "gapBeforeM": segment.gap_before_m,
+                    "lineMileage": read_mfl_work_mileage(segment.path / "workparaminfo.dat"),
                     "indexMonotonicSampled": segment.index_monotonic,
                     "status": (
                         "warning_tail_zero_possible"

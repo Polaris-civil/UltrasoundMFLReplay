@@ -1,0 +1,49 @@
+mathtype: false
+docxShowLineNumbers: false
+docxShowPageNumbers: true
+docxPageMargins:
+  top: 1.8cm
+  bottom: 1.8cm
+  left: 2cm
+  right: 2cm
+docxStyle:
+  Normal:
+    fontFamily: {western: Calibri, chinese: 微软雅黑}
+    fontSize: 10.5pt
+    alignment: left
+    firstLineIndentChars: 0
+    lineSpacing: 1.15
+    paragraphSpacing: {before: 0pt, after: 6pt}
+  Body Text:
+    fontFamily: {western: Calibri, chinese: 微软雅黑}
+    fontSize: 10.5pt
+    alignment: left
+    firstLineIndentChars: 0
+    lineSpacing: 1.15
+    paragraphSpacing: {before: 0pt, after: 6pt}
+  First Paragraph:
+    fontFamily: {western: Calibri, chinese: 微软雅黑}
+    fontSize: 10.5pt
+    alignment: left
+    firstLineIndentChars: 0
+    lineSpacing: 1.15
+  Title:
+    fontFamily: {western: Calibri, chinese: 微软雅黑}
+    fontSize: 21pt
+    bold: true
+    fontColor: '#000000'
+    alignment: left
+    paragraphSpacing: {before: 0pt, after: 18pt}
+  Heading 1:
+    fontFamily: {western: Calibri, chinese: 微软雅黑}
+    fontSize: 14pt
+    fontColor: '#234E70'
+    paragraphSpacing: {before: 14pt, after: 8pt}
+  Source Code:
+    fontFamily: {western: Consolas, chinese: 微软雅黑}
+    fontSize: 9pt
+    lineSpacing: 11pt
+    paragraphSpacing: {before: 0pt, after: 0pt}
+
+pandocMetadata:
+  number-sections: false

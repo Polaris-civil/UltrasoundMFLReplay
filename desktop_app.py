@@ -2541,6 +2541,18 @@ class ReplayWindow(QMainWindow):
             button.clicked.connect(lambda checked=False, step=delta: self.move_position(step))
             distance_jump_layout.addWidget(button)
         control_layout.addLayout(distance_jump_layout, 8, 0, 1, 4)
+        self.mileage_source_combo = QComboBox()
+        self.mileage_source_combo.addItem("接头相对里程", "relative")
+        self.mileage_source_combo.addItem("线路里程（公里+米）", "dat")
+        self.mileage_source_combo.setToolTip(
+            "读取各 EX 段 workparaminfo.dat 的起始公里数和增减里程方向，"
+            "叠加本段 index 增量 × 标定比例。跳转起点仍使用接头相对里程。"
+        )
+        saved_source = _read_json_config(self.config_path).get("mileage_display", "relative")
+        self.mileage_source_combo.setCurrentIndex(1 if saved_source == "dat" else 0)
+        self.mileage_source_combo.currentIndexChanged.connect(self.on_mileage_source_changed)
+        control_layout.addWidget(QLabel("里程显示"), 9, 0)
+        control_layout.addWidget(self.mileage_source_combo, 9, 1, 1, 3)
         side_layout.addWidget(control_group)
         filter_group = QGroupBox("\u8d85\u58f0\u7b5b\u9009")
         filter_layout = QVBoxLayout(filter_group)
@@ -5322,9 +5334,10 @@ class ReplayWindow(QMainWindow):
         self.timeline.setValue(int(ratio * 100000))
         self.timeline.blockSignals(False)
         self.range_label.setText(
-            "范围：" + format_distance(self.view_x_start)
-            + "  →  " + format_distance(self.view_x_start + self.window_width)
-            + "    接头：0.00 m"
+            "范围：" + self.format_display_mileage(self.view_x_start)
+            + "  →  " + self.format_display_mileage(self.view_x_start + self.window_width)
+            + ("    接头：0.00 m" if self.mileage_source_combo.currentData() == "relative"
+               else "    跳转起点使用接头相对里程")
         )
 
     def schedule_request(self) -> None:
@@ -5736,6 +5749,40 @@ class ReplayWindow(QMainWindow):
             button.setChecked(False)
         self.schedule_request()
 
+    def format_display_mileage(self, value: float) -> str:
+        """Map a shared coordinate back to the containing DAT segment's index."""
+        if self.mileage_source_combo.currentData() != "dat" or not self.manifest:
+            return format_distance(value)
+        coordinate = self.manifest["coordinate"]
+        scale = float(coordinate["scaleMmPerUnit"]) / 1000.0
+        direction = int(coordinate["directionSign"])
+        joint_units = float(self.manifest["joint"]["mflGlobalIndexUnits"])
+        units = value / (scale * direction) + joint_units
+        for segment in self.manifest["mfl"]["segments"]:
+            if segment["globalStartUnits"] <= units <= segment["globalEndUnits"]:
+                mileage = segment.get("lineMileage", {})
+                if not mileage.get("available"):
+                    return f"{segment['name']} 无线路里程"
+                delta_m = (units - segment["globalStartUnits"]) * scale
+                meters = float(mileage["startKm"]) * 1000 + int(mileage["directionSign"]) * delta_m
+                # Round before splitting so 999.9996 m carries into the next km.
+                millimeters = int(round(abs(meters) * 1000))
+                kilometers, remainder = divmod(millimeters, 1_000_000)
+                sign = "-" if meters < 0 and millimeters else ""
+                return f"{sign}{kilometers}+{remainder / 1000:07.3f}"
+        return "无 DAT 里程"
+
+    def on_mileage_source_changed(self, _index: int) -> None:
+        config = _read_json_config(self.config_path)
+        config["mileage_display"] = self.mileage_source_combo.currentData()
+        try:
+            _write_json_config(self.config_path, config)
+        except OSError as exc:
+            self.statusBar().showMessage(f"里程显示已切换，保存设置失败：{exc}")
+        self.us_plot.update()
+        self.mfl_plot.update()
+        self.update_timeline()
+
     def draw_x_grid(
         self,
         painter: QPainter,
@@ -5745,7 +5792,7 @@ class ReplayWindow(QMainWindow):
         x_start, x_end = self.view_range()
         painter.save()
         painter.setFont(QFont("Segoe UI", 8))
-        label_width = max(painter.fontMetrics().horizontalAdvance(format_distance(v)) for v in (x_start, x_end)) + 20
+        label_width = max(painter.fontMetrics().horizontalAdvance(self.format_display_mileage(v)) for v in (x_start, x_end)) + 20
         tick_count = max(1, min(6, int(geometry["plot_width"] / max(90, label_width))))
         for index in range(tick_count + 1):
             ratio = index / tick_count
@@ -5764,7 +5811,7 @@ class ReplayWindow(QMainWindow):
                 painter.drawText(
                     QRectF(x - 60, geometry["top"] + geometry["plot_height"] + 7, 120, 18),
                     Qt.AlignCenter | Qt.AlignTop,
-                    format_distance(value),
+                    self.format_display_mileage(value),
                 )
         painter.restore()
 
@@ -5799,7 +5846,7 @@ class ReplayWindow(QMainWindow):
         painter.drawText(
             QRectF(label_x + 2, label_y + 1, label_width - 4, 19),
             Qt.AlignCenter,
-            "里程 " + format_distance(self.cursor_x),
+            "里程 " + self.format_display_mileage(self.cursor_x),
         )
         painter.restore()
 
