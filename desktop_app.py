@@ -37,6 +37,7 @@ from PyQt5.QtGui import (
     QFontMetrics,
     QPainter,
     QPainterPath,
+    QPolygonF,
     QPen,
 )
 from PyQt5.QtSvg import QSvgRenderer
@@ -1742,7 +1743,7 @@ class MflPlot(PlotCanvas):
             layer.setDevicePixelRatio(ratio)
             layer.fill(Qt.transparent)
             trace_painter = QPainter(layer)
-            trace_painter.setRenderHint(QPainter.Antialiasing, False)
+            trace_painter.setRenderHint(QPainter.Antialiasing, True)
             for row_index, row in enumerate(rows[:row_count]):
                 top = row_top(row_index)
                 middle = top + row_height / 2.0
@@ -1902,48 +1903,54 @@ class MflPlot(PlotCanvas):
         if visible_length <= 0:
             return
         data = self.owner.data
-        if getattr(self, "_raw_path_data", None) is not data:
-            self._raw_path_data = data
-            self._raw_paths = {}
+        if getattr(self, "_trace_array_data", None) is not data:
+            self._trace_array_data = data
+            self._trace_arrays = {}
         key = (id(xs), id(values))
-        path = self._raw_paths.get(key)
-        if path is None:
-            # Build once in data coordinates, preserving every buffered point.
-            path = QPainterPath()
-            started = False
-            for index in range(length):
-                try:
-                    x = float(xs[index])
-                    value = float(values[index])
-                except (TypeError, ValueError):
-                    started = False
-                    continue
-                if not math.isfinite(x) or not math.isfinite(value):
-                    started = False
-                    continue
-                if not started:
-                    path.moveTo(x, value)
-                    started = True
-                else:
-                    path.lineTo(x, value)
-            self._raw_paths[key] = path
-        view_start, view_end = self.owner.view_range()
+        arrays = self._trace_arrays.get(key)
+        if arrays is None:
+            # Convert once per buffer, without a Python loop over every point.
+            try:
+                arrays = (np.asarray(xs[:length], dtype=np.float64),
+                          np.asarray(values[:length], dtype=np.float64))
+            except (TypeError, ValueError):
+                # Malformed entries are gaps, never connections across bad data.
+                def number(value):
+                    try:
+                        return float(value)
+                    except (TypeError, ValueError):
+                        return float("nan")
+                arrays = (np.fromiter((number(v) for v in xs[:length]), float),
+                          np.fromiter((number(v) for v in values[:length]), float))
+            self._trace_arrays[key] = arrays
+        x_array, y_array = arrays
+        # Submit only the viewport plus its two boundary neighbours to Qt.
+        # A clipped full read-ahead path still costs the stroker CPU time.
+        x = x_array[visible_start:visible_stop]
+        y = y_array[visible_start:visible_stop]
         x_scale = geometry["plot_width"] / max(0.000001, view_end - view_start)
+        finite = np.isfinite(x) & np.isfinite(y)
+        boundaries = np.flatnonzero(np.diff(np.r_[False, finite, False]))
         painter.save()
-        painter.translate(geometry["left"] - view_start * x_scale, middle)
-        painter.scale(x_scale, -scale)
-        # Qt's one-device-pixel pen has a fast raster path. Adjacent thin
-        # strokes retain visibility without the expensive wide-pen stroker.
-        ratio = self.devicePixelRatioF()
-        stroke_count = max(2, round(1.5 * ratio))
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # Qt's thin polyline rasterizer avoids the expensive wide-path stroker.
         pen = QPen(color, 1.0)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
-        for stroke in range(stroke_count):
-            painter.drawPath(path)
-            painter.translate(0.0, -1.0 / (ratio * max(scale, 0.000001)))
+        for start, stop in zip(boundaries[::2], boundaries[1::2]):
+            count = int(stop - start)
+            if count < 2:
+                continue
+            polygon = QPolygonF(count)
+            storage = polygon.data()
+            storage.setsize(count * 2 * np.dtype(np.float64).itemsize)
+            points = np.frombuffer(storage, dtype=np.float64).reshape(count, 2)
+            points[:, 0] = geometry["left"] + (x[start:stop] - view_start) * x_scale
+            points[:, 1] = middle - y[start:stop] * scale
+            painter.drawPolyline(polygon)
         painter.restore()
+
 
 
 
