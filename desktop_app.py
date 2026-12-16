@@ -81,6 +81,8 @@ from annotation_store import (
 )
 from model_result_store import ModelResultStore, ULTRASOUND_FEATURES
 from spatial_band_detector import scan_candidates
+from scan_review import ScanReview
+from scan_review_panel import ReviewPanel
 from ultrasound_feature_detector import scan_ultrasound_features
 from version_update import (
     APP_VERSION,
@@ -1009,6 +1011,7 @@ class BandScanWorker(QThread):
         replay_range: Optional[tuple[float, float]],
         mode: str = "frequency",
         ultrasound_offset: float = 0.0,
+        random_sample: Optional[tuple[float, int, int]] = None,
     ) -> None:
         super().__init__()
         self.service = service
@@ -1016,6 +1019,8 @@ class BandScanWorker(QThread):
         self.replay_range = replay_range
         self.mode = mode
         self.ultrasound_offset = ultrasound_offset
+        self.random_sample = random_sample
+        self.samples = []
 
     def run(self) -> None:
         try:
@@ -1030,8 +1035,8 @@ class BandScanWorker(QThread):
                                          ultrasound_offset=self.ultrasound_offset,
                                          **options)
             else:
-                scan_candidates(self.service.mfl, self.service.dataset_name,
-                                self.output_path, **options)
+                self.samples = scan_candidates(self.service.mfl, self.service.dataset_name,
+                                               self.output_path, random_sample=self.random_sample, **options)
             if not self.isInterruptionRequested():
                 mfl = None if self.mode == "ultrasound" else self.service.mfl
                 self.ready.emit(ModelResultStore(self.output_path, mfl))
@@ -1290,6 +1295,18 @@ class PlotCanvas(QWidget):
         geometry = self.geometry_info()
         plot_left = geometry["left"]
         plot_right = plot_left + geometry["plot_width"]
+        if (self is self.owner.mfl_plot and event.button() == Qt.RightButton
+                and self.owner.review_panel.switch.isChecked()
+                and plot_left <= event.x() <= plot_right):
+            rail = self.owner.annotation_side_at_y(event.y(), geometry)
+            top, height = self.owner.annotation_scope_bounds(geometry, rail)
+            if top <= event.y() <= top + height:
+                self.owner.review_panel.context_menu(
+                    self.pixel_to_x(event.x(), geometry), rail, event.globalPos(),
+                    min(0.25, self.owner.window_width * 5 / geometry["plot_width"]),
+                )
+            event.accept()
+            return
         if (event.button() == Qt.LeftButton and self.owner.measure_mode
                 and plot_left <= event.x() <= plot_right
                 and geometry["top"] <= event.y() <= geometry["top"] + geometry["plot_height"]):
@@ -2041,6 +2058,7 @@ class MflPlot(PlotCanvas):
         painter.restore()
         self.owner.draw_annotation_selection(painter, geometry)
         self.owner.draw_annotation_dimensions(painter, geometry)
+        self.owner.review_panel.draw(painter, geometry)
         self.owner.draw_measurement(painter, geometry)
         if not has_data:
             painter.setPen(QColor(theme["annotation"]))
@@ -3102,9 +3120,34 @@ class ReplayWindow(QMainWindow):
         self.band_scan_scope.addItem("当前回放窗口", "window")
         self.band_scan_scope.addItem("自定义范围", "custom")
         self.band_scan_scope.addItem("整条漏磁数据", "all")
+        self.band_scan_scope.addItem("随机分段扫描", "random")
         self.band_scan_scope.setEnabled(False)
         band_scan_layout.addWidget(self.band_scan_scope)
         self.band_scan_mode.currentIndexChanged.connect(self.update_scan_range_limits)
+
+        self.sample_controls = QWidget()
+        sample_layout = QGridLayout(self.sample_controls)
+        sample_layout.setContentsMargins(0, 0, 0, 0)
+        self.sample_km = QDoubleSpinBox()
+        self.sample_km.setAccessibleName("随机扫描总里程（km）")
+        self.sample_km.setDecimals(3)
+        self.sample_km.setRange(0.005, 100000)
+        self.sample_km.setValue(20)
+        self.sample_count = QSpinBox()
+        self.sample_count.setAccessibleName("随机扫描段数")
+        self.sample_count.setRange(1, 1000)
+        self.sample_count.setValue(10)
+        self.sample_hint = QLabel()
+        sample_layout.addWidget(QLabel("随机选取"), 0, 0)
+        sample_layout.addWidget(self.sample_km, 0, 1)
+        sample_layout.addWidget(QLabel("km 进行扫描"), 0, 2)
+        sample_layout.addWidget(QLabel("分为"), 1, 0)
+        sample_layout.addWidget(self.sample_count, 1, 1)
+        sample_layout.addWidget(self.sample_hint, 1, 2)
+        self.sample_km.valueChanged.connect(self.update_sample_controls)
+        self.sample_count.valueChanged.connect(self.update_sample_controls)
+        self.sample_controls.hide()
+        band_scan_layout.addWidget(self.sample_controls)
 
         self.band_scan_bounds = QWidget()
         bounds_layout = QGridLayout(self.band_scan_bounds)
@@ -3136,6 +3179,8 @@ class ReplayWindow(QMainWindow):
         self.band_scan_status.setObjectName("InfoLabel")
         self.band_scan_status.setWordWrap(True)
         band_scan_layout.addWidget(self.band_scan_status)
+        self.review_panel = ReviewPanel(self, _write_json_config)
+        band_scan_layout.addWidget(self.review_panel)
         self.band_scan_list = QListWidget()
         self.band_scan_list.setMinimumHeight(74)
         self.band_scan_list.setMaximumHeight(126)
@@ -3791,11 +3836,7 @@ class ReplayWindow(QMainWindow):
         self.model_result_open_button.clicked.connect(
             self.choose_model_result_file
         )
-        self.band_scan_scope.currentIndexChanged.connect(
-            lambda: self.band_scan_bounds.setVisible(
-                self.band_scan_scope.currentData() == "custom"
-            )
-        )
+        self.band_scan_scope.currentIndexChanged.connect(self.update_sample_controls)
         self.band_scan_use_window_button.clicked.connect(self.set_band_scan_bounds_from_view)
         self.band_scan_button.clicked.connect(self.toggle_band_scan)
         self.band_scan_list.currentRowChanged.connect(self.select_band_scan_row)
@@ -4379,8 +4420,11 @@ class ReplayWindow(QMainWindow):
         self.band_scan_result_path = store.path if store is not None else None
         if store is None:
             self.band_scan_stores.clear()
+            self.review_panel.load(None)
         else:
             self.band_scan_stores[source] = store
+            if source == "mfl":
+                self.review_panel.load(None)
         self.band_scan_predictions = [item for saved in self.band_scan_stores.values() for item in saved.predictions]
         self.band_scan_list.blockSignals(True)
         self.band_scan_list.clear()
@@ -4412,7 +4456,9 @@ class ReplayWindow(QMainWindow):
         self.mfl_plot.update()
 
     def reveal_band_scan_results(self) -> None:
-        if self.band_scan_list.isVisible():
+        if self.review_panel.isVisible():
+            self.tool_stack.currentWidget().ensureWidgetVisible(self.review_panel, 0, 4)
+        elif self.band_scan_list.isVisible():
             self.tool_stack.currentWidget().ensureWidgetVisible(self.band_scan_list, 0, 4)
 
     def set_band_scan_bounds_from_view(self) -> None:
@@ -4420,8 +4466,22 @@ class ReplayWindow(QMainWindow):
         self.band_scan_start_spin.setValue(start)
         self.band_scan_end_spin.setValue(end)
 
+    def update_sample_controls(self) -> None:
+        scope = self.band_scan_scope.currentData()
+        self.band_scan_bounds.setVisible(scope == "custom")
+        self.sample_controls.setVisible(scope == "random")
+        length = self.sample_km.value() / self.sample_count.value()
+        self.sample_hint.setText(f"段 · 每段 {length:.4g} km")
+
     def update_scan_range_limits(self) -> None:
         ultrasound_mode = self.band_scan_mode.currentData() == "ultrasound"
+        idx = self.band_scan_scope.findData("random")
+        if ultrasound_mode and idx >= 0:
+            if self.band_scan_scope.currentIndex() == idx:
+                self.band_scan_scope.setCurrentIndex(0)
+            self.band_scan_scope.removeItem(idx)
+        elif not ultrasound_mode and idx < 0:
+            self.band_scan_scope.addItem("随机分段扫描", "random")
         mode_name = "超声" if ultrasound_mode else "漏磁"
         self.band_scan_scope.setItemText(self.band_scan_scope.findData("all"), f"整条{mode_name}数据")
         service = self.worker.service
@@ -4452,7 +4512,11 @@ class ReplayWindow(QMainWindow):
         self.update_scan_range_limits()
         scope = self.band_scan_scope.currentData()
         replay_range = None
-        if scope == "window":
+        sample_spec = None
+        if scope == "random":
+            sample_spec = (self.sample_km.value() * 1000, self.sample_count.value(),
+                           int.from_bytes(os.urandom(6), "big"))
+        elif scope == "window":
             replay_range = self.view_range()
         elif scope == "kilometer":
             end = self.band_scan_end_spin.maximum() if is_ultrasound else self.data_end
@@ -4473,7 +4537,7 @@ class ReplayWindow(QMainWindow):
             APP_DIR / "outputs" / ("超声特征辨识" if is_ultrasound else "焊缝与振动辨识")
             / f"{dataset_file_name}_候选_{time.time_ns()}.csv"
         )
-        worker = BandScanWorker(service, output_path, replay_range, mode, self.us_alignment_offset_m)
+        worker = BandScanWorker(service, output_path, replay_range, mode, self.us_alignment_offset_m, sample_spec)
         self.band_scan_worker = worker
         self.band_scan_cancelled = False
         worker.progress.connect(self.on_band_scan_progress)
@@ -4483,6 +4547,7 @@ class ReplayWindow(QMainWindow):
         self.band_scan_scope.setEnabled(False)
         self.band_scan_bounds.setEnabled(False)
         self.band_scan_mode.setEnabled(False)
+        self.sample_controls.setEnabled(False)
         self.band_scan_button.setText("停止扫描")
         self.band_scan_status.setToolTip("")
         self.band_scan_status.setText("正在准备扫描…")
@@ -4498,6 +4563,12 @@ class ReplayWindow(QMainWindow):
         worker = self.band_scan_worker
         self.set_band_scan_results(store, "ultrasound" if worker is not None and worker.mode == "ultrasound" else "mfl")
         range_text = ""
+        if worker is not None and worker.samples:
+            review = ScanReview(store, worker.service.dataset_name, APP_VERSION, worker.random_sample,
+                                worker.samples, (self.manifest or {}).get("mfl", {}).get("segments", []))
+            self.review_panel.load(review)
+            self.band_scan_source_check.setChecked(True)
+            range_text = f"（随机 {len(worker.samples)} 段，共 {worker.random_sample[0]/1000:g} km）"
         if worker is not None and worker.replay_range is not None:
             start, end = worker.replay_range
             range_text = f"（{start:,.3f} 至 {end:,.3f} m）"
@@ -4524,6 +4595,7 @@ class ReplayWindow(QMainWindow):
             worker.deleteLater()
         self.band_scan_button.setText("开始扫描")
         self.band_scan_mode.setEnabled(True)
+        self.sample_controls.setEnabled(True)
         if self._stopping_worker is None:
             self.band_scan_scope.setEnabled(True)
             self.band_scan_bounds.setEnabled(True)
@@ -5052,6 +5124,7 @@ class ReplayWindow(QMainWindow):
     def on_annotation_mode_toggled(self, checked: bool) -> None:
         self.annotation_mode = bool(checked)
         if self.annotation_mode:
+            self.review_panel.switch.setChecked(False)
             self.measure_button.setChecked(False)
             if self.playing:
                 self.playing = False
@@ -5626,6 +5699,7 @@ class ReplayWindow(QMainWindow):
         self.measure_mode = checked
         self.measure_button.setText("结束测量" if checked else "测量两点距离")
         if checked:
+            self.review_panel.switch.setChecked(False)
             self.annotation_mode_button.setChecked(False)
             if self.playing:
                 self.playing = False
@@ -6647,6 +6721,8 @@ class ReplayWindow(QMainWindow):
             x0, m0 = anchors[index - 1]
             return ReplayWindow.format_line_meters(m0 + (m1 - m0) * (value - x0) / (x1 - x0))
         if self.mileage_source_combo.currentData() != "dat" or not self.manifest:
+            if self.review_panel.switch.isChecked():
+                return f"{value:.3f} m"
             return format_distance(value)
         coordinate = self.manifest["coordinate"]
         scale = float(coordinate["scaleMmPerUnit"]) / 1000.0

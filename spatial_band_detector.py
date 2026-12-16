@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from math import ceil
+from math import ceil, floor
+from random import Random
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -15,6 +16,14 @@ from server import DataLoadCancelled, MFLDataset, MFLSegment
 STEP_M = 0.1
 MAX_SOURCE_GAP_M = 0.01
 ENERGY_FLOOR = 1e-12
+VOTE_THRESHOLD = 5
+WELD_HIGH_MIN = 10
+VIBRATION_LOW_MIN = 10
+VIBRATION_HIGH_MIN = 0.5
+VIBRATION_HIGH_MAX = 2
+WEAK_LOW_MIN = 8
+WEAK_HIGH_MAX = 4
+PROMOTION_DISTANCE_M = 0.3
 CHANNEL_NAMES = tuple(
     f"{rail}{axis}channel{number}"
     for rail in ("left", "right")
@@ -126,11 +135,13 @@ def _window_metrics(
                  & np.isfinite(target).all(axis=-1)).reshape(-1, 2, 2, 8)
         low_ratio, high_ratio = ratios[..., 0], ratios[..., 1]
         if weak_votes is not None:
-            strong = (low_ratio >= 10) & (high_ratio >= 0.5) & (high_ratio <= 2)
-            weak = (low_ratio >= 8) & (high_ratio >= 0.5) & (high_ratio <= 4)
+            strong = ((low_ratio >= VIBRATION_LOW_MIN) & (high_ratio >= VIBRATION_HIGH_MIN)
+                      & (high_ratio <= VIBRATION_HIGH_MAX))
+            weak = ((low_ratio >= WEAK_LOW_MIN) & (high_ratio >= VIBRATION_HIGH_MIN)
+                    & (high_ratio <= WEAK_HIGH_MAX))
             weak_votes[batch] = (valid & weak).sum(axis=-1)
         else:
-            strong = high_ratio >= 10
+            strong = high_ratio >= WELD_HIGH_MIN
         votes[batch] = (valid & strong).sum(axis=-1)
         medians[batch] = np.median(ratios, axis=3)
         advance(float(batch_centers[-1]))
@@ -180,14 +191,14 @@ def _scan_span(
             segment, index, centers, origin, spacing, span, samples, stop,
             lambda position: progress(hint_name, position), vibration,
         )
-        hits = (votes >= 5).any(axis=-1)
+        hits = (votes >= VOTE_THRESHOLD).any(axis=-1)
         promoted = np.zeros_like(hits)
         if weak_votes is not None:
             for side in range(2):
                 opposite = centers[hits[:, 1 - side]]
-                nearby = (np.searchsorted(opposite, centers + 0.3 + 1e-8, "right")
-                          > np.searchsorted(opposite, centers - 0.3 - 1e-8, "left"))
-                promoted[:, side] = nearby & ~hits[:, side] & (weak_votes[:, side] >= 5).any(axis=-1)
+                nearby = (np.searchsorted(opposite, centers + PROMOTION_DISTANCE_M + 1e-8, "right")
+                          > np.searchsorted(opposite, centers - PROMOTION_DISTANCE_M - 1e-8, "left"))
+                promoted[:, side] = nearby & ~hits[:, side] & (weak_votes[:, side] >= VOTE_THRESHOLD).any(axis=-1)
             votes[promoted] = weak_votes[promoted]
             hits |= promoted
 
@@ -241,6 +252,58 @@ def _scan_span(
                 }
 
 
+def sample_ranges(
+    mfl: MFLDataset, total_m: float, count: int, seed: int,
+    stop: Callable[[], None], progress: Callable[[str], None],
+) -> list[dict]:
+    """Draw equal disjoint intervals inside continuous DAT runs, in replay coordinates."""
+    if count < 1 or total_m < 5 * count:
+        raise ValueError("每段至少需要 5 m，请增加总里程或减少段数。")
+    length = total_m / count
+    rng = Random(seed)
+    runs = []
+    capacity = 0
+    for segment in mfl.segments:
+        stop()
+        progress(f"{segment.name} 正在查找连续漏磁数据…")
+        index = segment.channels[CHANNEL_NAMES[0]]["index"]
+        for first, end in _continuous_spans(index, mfl.scale_m_per_unit, stop):
+            stop()
+            lo, hi = sorted(float(mfl.x_from_global_units(
+                segment.global_start_units + int(index[i]) - segment.first_index
+            )) for i in (first, end - 1))
+            if hi - lo < 5:  # target plus the two background windows
+                continue
+            slots = floor((hi - lo + 1e-8) / length)
+            if slots:
+                runs.append((segment.name, lo, hi, slots, (first, end)))
+                capacity += slots
+    if capacity < count:
+        raise ValueError(f"连续漏磁数据不足：每段 {length:g} m 最多可抽 {capacity} 段，"
+                         "请减少总里程或缩短单段长度。")
+    # Sample capacity slots without replacement, then distribute unused
+    # length randomly within each selected run (no fixed starting grid).
+    slots = iter(sorted(rng.sample(range(capacity), count)))
+    selected = next(slots, capacity)
+    result = []
+    offset = 0
+    for name, lo, hi, size, span in runs:
+        offset += size
+        n = 0
+        while selected < offset:
+            n += 1
+            selected = next(slots, capacity)
+        free = max(0.0, hi - lo - n * length)
+        for i, gap in enumerate(sorted(rng.random() * free for _ in range(n))):
+            start = lo + gap + i * length
+            result.append(dict(mfl_segment=name, start_m=start, end_m=start + length,
+                               source_span=span))
+    result.sort(key=lambda r: r["start_m"])
+    for number, row in enumerate(result, 1):
+        row["number"] = number
+    return result
+
+
 def scan_candidates(
     mfl: MFLDataset,
     dataset: str,
@@ -249,7 +312,8 @@ def scan_candidates(
     stop_requested: Callable[[], bool],
     progress: Callable[[str], None],
     replay_range: tuple[float, float] | None = None,
-) -> None:
+    random_sample: tuple[float, int, int] | None = None,
+) -> list[dict]:
     """Write a RECSV from the active dataset's raw DAT and replay coordinates."""
     spacing = mfl.scale_m_per_unit
     if not 0 < spacing <= MAX_SOURCE_GAP_M:
@@ -259,10 +323,14 @@ def scan_candidates(
         if stop_requested():
             raise DataLoadCancelled()
 
+    samples = sample_ranges(mfl, *random_sample, check_stop, progress) if random_sample else []
     events = []
     scanned = False
     for number, segment in enumerate(mfl.segments, 1):
         check_stop()
+        selected = [row for row in samples if row["mfl_segment"] == segment.name]
+        if samples and not selected:
+            continue
         origin = segment.first_index + (
             mfl.joint_global_units - segment.global_start_units
         )
@@ -288,8 +356,19 @@ def scan_candidates(
             progress(f"{prefix} {hint_name}扫描 {percent:.0%}，接头相对里程 {position * mfl.direction_sign:,.1f} m")
 
         try:
-            for span in _continuous_spans(index, spacing, check_stop):
-                events.extend(_scan_span(mfl, segment, index, span, origin, bounds, check_stop, report))
+            if selected:
+                for sample in selected:
+                    check_stop()
+                    prefix = f"第 {sample['number']}/{len(samples)} 段 · {segment.name}"
+                    bounds = tuple(sorted(sample[k] * mfl.direction_sign
+                                          for k in ("start_m", "end_m")))
+                    for event in _scan_span(mfl, segment, index, sample["source_span"],
+                                            origin, bounds, check_stop, report):
+                        event["sample_number"] = sample["number"]
+                        events.append(event)
+            else:
+                for span in _continuous_spans(index, spacing, check_stop):
+                    events.extend(_scan_span(mfl, segment, index, span, origin, bounds, check_stop, report))
         except ValueError as exc:
             raise ValueError(f"{segment.name}：{exc}") from exc
 
@@ -297,4 +376,7 @@ def scan_candidates(
     if not scanned:
         raise ValueError("所选范围内连续漏磁数据不足，无法布置目标和背景窗口")
     events.sort(key=lambda row: (row["x_start_m"], row["rail"], row["frequency_hint"]))
-    write_scan_results(output_path, CSV_FIELDS, events, dataset, check_stop)
+    fields = CSV_FIELDS + ("sample_number",) if samples else CSV_FIELDS
+    write_scan_results(output_path, fields, events, dataset, check_stop)
+    return [{key: value for key, value in row.items() if key != "source_span"}
+            for row in samples]
