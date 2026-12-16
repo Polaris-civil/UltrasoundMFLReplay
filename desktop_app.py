@@ -1304,6 +1304,7 @@ class PlotCanvas(QWidget):
                 self.owner.review_panel.context_menu(
                     self.pixel_to_x(event.x(), geometry), rail, event.globalPos(),
                     min(0.25, self.owner.window_width * 5 / geometry["plot_width"]),
+                    event.pos(),
                 )
             event.accept()
             return
@@ -5167,6 +5168,11 @@ class ReplayWindow(QMainWindow):
     def delete_annotation_shortcut(self) -> None:
         focus = QApplication.focusWidget()
         if isinstance(focus, (QLineEdit, QSpinBox, QDoubleSpinBox)):
+            return
+        if focus is self.review_panel.marks:
+            self.review_panel.delete_selected()
+            return
+        if self.review_panel.switch.isChecked():
             return
         if self.manifest and self.annotation_delete_button.isEnabled():
             self.delete_selected_annotation()

@@ -15,7 +15,7 @@ import numpy as np
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QFileDialog, QMenu
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox
 from annotation_store import MFL_CHANNELS, MFL_RECORD_DTYPE
 from desktop_app import ReplayWindow, DataWorker, BandScanWorker, configure_application
 from model_result_store import ModelResultStore
@@ -167,9 +167,49 @@ class ReviewTest(unittest.TestCase):
             panel.export()
         self.assertEqual(json.loads(dest.read_text("utf8"))["records"], saved["records"])
         if len(sys.argv) > 1 and sys.argv[1].endswith(".png"):
+            win.tool_stack.currentWidget().ensureWidgetVisible(panel.marks, 0, 10)
             win.grab().save(sys.argv[1])
+        self.assertEqual(panel.marks.count(), 3)
+        self.assertFalse(panel.delete_button.isEnabled())
+        with patch.object(win, "center_on") as center:
+            QTest.mouseClick(panel.marks.viewport(), Qt.LeftButton,
+                             pos=panel.marks.visualItemRect(panel.marks.item(2)).center())
+            center.assert_called_with(review.records[0]["x_m"])
+        self.assertTrue(panel.delete_button.isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            panel.delete_button.click()
+        self.assertEqual(json.loads(review.path.read_text("utf8")), saved)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            panel.delete_button.click()
+        updated = json.loads(review.path.read_text("utf8"))
+        self.assertEqual(updated["records"], saved["records"][1:])
+        self.assertEqual(updated["predictions"], saved["predictions"])
+        self.assertEqual(updated["summary"]["overall"]["fp"], 0)
+        self.assertEqual(updated["reviewed_summary"]["overall"]["tp"], 2)
+        self.assertTrue(click(2, "left", 2)[2])
+        self.assertEqual(panel.marks.count(), 3)
+        # Right-click the text away from the dashed line, on the right rail.
+        plot = win.mfl_plot
+        g = plot.geometry_info()
+        y, _ = win.annotation_scope_bounds(g, "right")
+        point = QPoint(round(plot.x_to_pixel(start + 4, g)) + 25, round(y + 12))
+        def pick_delete(menu, pos):
+            return next(a for a in menu.actions() if a.text().startswith("删除标记"))
+        with patch.object(QMenu, "exec_", pick_delete), patch.object(
+                QMessageBox, "question", return_value=QMessageBox.Yes):
+            QTest.mouseClick(plot, Qt.RightButton, pos=point)
+        self.assertEqual([r["rail"] for r in review.records], ["left", "left"])
+        self.assertEqual(json.loads(review.path.read_text("utf8"))["summary"]["vibration_interference"]["fn"], 0)
+        with patch.object(win, "center_on"), patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            panel.marks.setFocus()
+            panel.marks.setCurrentRow(1)
+            QTest.keyClick(panel.marks, Qt.Key_Delete)
+        self.assertEqual(len(review.records), 1)
+        self.assertEqual(review.records[0]["event_id"], "E1")
         panel.undo.click()
-        self.assertEqual(len(json.loads(review.path.read_text("utf8"))["records"]), 2)
+        self.assertEqual(json.loads(review.path.read_text("utf8"))["records"], [])
+        self.assertFalse(panel.delete_button.isEnabled())
+        self.assertFalse(panel.undo.isEnabled())
         win.set_band_scan_results(None)
         self.assertFalse(panel.switch.isChecked())
         self.assertIsNone(panel.review)
