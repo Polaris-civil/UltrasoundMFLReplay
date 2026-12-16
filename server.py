@@ -8,6 +8,7 @@ import re
 import time
 import traceback
 import webbrowser
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,7 @@ from typing import Any, Callable
 import numpy as np
 
 from ultrasound_converter import ensure_binary_data
+from ultrasound_dat import dat_files, read_dat
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -54,6 +56,10 @@ DISPLAY_ROWS = tuple(
 DEFAULT_SCALE_MM = 0.57462
 DEFAULT_MFL_MAX_POINTS = 3600
 DEFAULT_US_MAX_RECORDS = 120_000
+# The RFRP B-scan draws DAT code 200 at the rail foot. Cached CSVs in
+# the legacy format encode that same reference at depth 120.
+RFRP_DAT_RAIL_BOTTOM = 200.0
+RFRP_CSV_RAIL_BOTTOM = 120.0
 MAX_DETAIL_WINDOW_M = 200.0
 JOINT_BOUNDARY_VALUES = (-10_000, 9_995)
 JOINT_SCAN_SAMPLE_STRIDE = 32
@@ -1033,12 +1039,11 @@ class MFLDataset:
         reference = segment.channels["leftxchannel1"]
 
         if segment.index_monotonic:
-            start = int(
-                np.searchsorted(reference["index"], raw_low, side="left")
-            )
-            stop = int(
-                np.searchsorted(reference["index"], raw_high, side="right")
-            )
+            # The index is a strided view of memory-mapped records. Bisect reads
+            # only the probed entries, including when the limits are fractional.
+            indices = reference["index"]
+            start = bisect_left(indices, math.ceil(raw_low))
+            stop = bisect_right(indices, math.floor(raw_high))
             return max(0, start), min(segment.count, stop)
 
         indices = np.asarray(reference["index"][:])
@@ -1299,10 +1304,12 @@ class MFLDataset:
 class USChunk:
     key: int
     path: Path
-    records: np.memmap
+    records: np.ndarray
     id_min: int
     id_max: int
     sorted_by_id_sampled: bool
+    line_x: np.ndarray | None = None
+    line_order: np.ndarray | None = None
 
 
 class UltrasoundDataset:
@@ -1321,7 +1328,10 @@ class UltrasoundDataset:
         self.joint_id = int(joint_id)
         self.direction_sign = 1 if int(direction_sign) >= 0 else -1
         self.cache_limit = max(1, int(cache_limit))
-        self.cache: OrderedDict[str, np.memmap] = OrderedDict()
+        self.cache: OrderedDict[tuple[Path, int], np.ndarray] = OrderedDict()
+        self.depth_mm_per_unit = 176.0 / 127.0
+        self.rail_bottom_depth = RFRP_CSV_RAIL_BOTTOM * self.depth_mm_per_unit
+        self.joint_gates = JOINT_US_GATES
         self.manifest = json.loads(
             (data_dir / "manifest.json").read_text(encoding="utf-8-sig")
         )
@@ -1366,14 +1376,119 @@ class UltrasoundDataset:
             )
 
     def relative_range(self) -> tuple[float, float]:
+        if self.chunks[0].line_x is not None:
+            return (
+                min(float(chunk.line_x[0]) for chunk in self.chunks),
+                max(float(chunk.line_x[-1]) for chunk in self.chunks),
+            )
         values = (
             np.asarray([self.id_min, self.id_max], dtype=np.float64)
             - self.joint_id
         ) * self.scale_m_per_unit * self.direction_sign
         return float(values.min()), float(values.max())
 
-    def _cached_chunk(self, item: USChunk) -> np.memmap:
-        cache_key = str(item.path)
+    @classmethod
+    def from_dat(
+        cls, source: Path, scale_m_per_unit: float, joint_id: int,
+        direction_sign: int, depth_mm_per_unit: float,
+        progress_callback: Callable[[str], None] | None = None,
+        stop_callback: Callable[[], bool] | None = None,
+    ) -> UltrasoundDataset:
+        if not math.isfinite(depth_mm_per_unit) or depth_mm_per_unit <= 0:
+            raise ValueError("ultrasound_dat_depth_mm_per_unit 必须是正数")
+        dataset = cls.__new__(cls)
+        dataset.data_dir = source if source.is_dir() else source.parent
+        dataset.scale_m_per_unit = scale_m_per_unit
+        dataset.joint_id = joint_id
+        dataset.direction_sign = 1 if direction_sign >= 0 else -1
+        dataset.cache_limit = 6
+        dataset.cache = OrderedDict()
+        dataset.depth_mm_per_unit = depth_mm_per_unit
+        dataset.rail_bottom_depth = RFRP_DAT_RAIL_BOTTOM * depth_mm_per_unit
+        # The existing joint detector's gate set uses the standard CSV numbering.
+        dataset.joint_gates = frozenset((5, 0, 1, 13, 8, 9, 16, 6, 14))
+        dataset.chunks = []
+        dataset.warnings = []
+        files = dat_files(source)
+        gate_counts = np.zeros(29, dtype=np.int64)
+        track_counts = {}
+        mileage_by_id = {}
+
+        def check_cancel() -> None:
+            if stop_callback is not None and stop_callback():
+                raise DataLoadCancelled()
+
+        dtype = np.dtype([("id", "<u4"), ("depth", "<u4"), ("gate", "u1"),
+                          ("track", "u1"), ("segment", "<u4"), ("amplitude", "<u4")])
+        for path, segment in files:
+            check_cancel()
+            if progress_callback is not None:
+                progress_callback(f"正在读取超声 DAT：{path.name}")
+            echoes_by_track, mileage = read_dat(path, check_cancel)
+            mileage_by_id.update(mileage)
+            for track, echoes in echoes_by_track.items():
+                if not len(echoes):
+                    continue
+                records = np.empty(len(echoes), dtype=dtype)
+                for field in ("id", "depth", "gate"):
+                    records[field] = echoes[field]
+                records["amplitude"] = echoes["field4"]
+                records["track"] = track
+                records["segment"] = segment
+                if np.any(records["id"][1:] < records["id"][:-1]):
+                    records = records[np.argsort(records["id"], kind="stable")]
+                gate_counts += np.bincount(records["gate"], minlength=29)
+                track_counts[track] = track_counts.get(track, 0) + len(records)
+                dataset.chunks.append(USChunk(
+                    len(dataset.chunks), path, records,
+                    int(records["id"][0]), int(records["id"][-1]), True,
+                ))
+        if not dataset.chunks:
+            raise ValueError(f"超声 DAT 中没有可回放的 B 扫回波：{source}")
+        dataset.chunks.sort(key=lambda item: item.id_min)
+        dataset.id_min = min(chunk.id_min for chunk in dataset.chunks)
+        dataset.id_max = max(chunk.id_max for chunk in dataset.chunks)
+        dataset.manifest = {
+            "sourceFormat": "dat",
+            "totalRecords": sum(track_counts.values()),
+            "gateCounts": {gate: int(count) for gate, count in enumerate(gate_counts)},
+            "trackCounts": track_counts,
+            "lineMileage": [
+                [(ident - joint_id) * scale_m_per_unit * dataset.direction_sign, mileage]
+                for ident, mileage in sorted(
+                    mileage_by_id.items(), reverse=dataset.direction_sign < 0
+                )
+            ],
+        }
+        return dataset
+
+    def align_to_line_mileage(self, origin_m: float, direction: int) -> None:
+        """Project DAT echoes onto the replay axis of a calibrated MFL segment."""
+        anchors = self.manifest.get("lineMileage", [])
+        if len(anchors) < 2:
+            raise ValueError("超声 DAT 缺少线路里程标定点")
+        native_x, mileage = np.asarray(anchors, dtype=np.float64).T
+        line_x = (mileage - origin_m) * direction
+        for chunk in self.chunks:
+            raw_x = (
+                (chunk.records["id"].astype(np.float64) - self.joint_id)
+                * self.scale_m_per_unit * self.direction_sign
+            )
+            # Continue the end slopes for echoes just outside the first/last packet.
+            projected = np.interp(raw_x, native_x, line_x)
+            for mask, edge, inner in (
+                (raw_x < native_x[0], 0, 1),
+                (raw_x > native_x[-1], -1, -2),
+            ):
+                slope = (line_x[edge] - line_x[inner]) / (native_x[edge] - native_x[inner])
+                projected[mask] = line_x[edge] + (raw_x[mask] - native_x[edge]) * slope
+            chunk.line_order = np.argsort(projected, kind="stable")
+            chunk.line_x = projected[chunk.line_order]
+        self.manifest["lineMileage"] = [[x, origin_m + x * direction] for x in sorted(set(line_x))]
+        self.manifest["alignedByLineMileage"] = True
+
+    def _cached_chunk(self, item: USChunk) -> np.ndarray:
+        cache_key = (item.path, item.key)
         if cache_key in self.cache:
             records = self.cache.pop(cache_key)
             self.cache[cache_key] = records
@@ -1389,7 +1504,7 @@ class UltrasoundDataset:
         x_end_m: float,
         tracks: list[int] | None = None,
         gates: list[int] | None = None,
-        max_records: int = DEFAULT_US_MAX_RECORDS,
+        max_records: int | None = DEFAULT_US_MAX_RECORDS,
     ) -> dict[str, Any]:
         x_low = min(float(x_start_m), float(x_end_m))
         x_high = max(float(x_start_m), float(x_end_m))
@@ -1402,16 +1517,21 @@ class UltrasoundDataset:
         id_high = min(np.iinfo(np.uint32).max + 1, id_high)
 
         blocks: list[np.ndarray] = []
+        line_positions: list[np.ndarray] = []
         raw_count = 0
         for chunk in self.chunks:
-            if chunk.id_max < id_low or chunk.id_min >= id_high:
-                continue
-
-            records = self._cached_chunk(chunk)
+            # An uncapped analytical scan runs alongside the replay reader.
+            records = chunk.records if max_records is None else self._cached_chunk(chunk)
             ids = records["id"]
-            if chunk.sorted_by_id_sampled:
-                start = int(np.searchsorted(ids, id_low, side="left"))
-                stop = int(np.searchsorted(ids, id_high, side="left"))
+            if chunk.line_x is not None:
+                start = int(np.searchsorted(chunk.line_x, x_low, side="left"))
+                stop = int(np.searchsorted(chunk.line_x, x_high, side="right"))
+                block = records[chunk.line_order[start:stop]]
+            elif chunk.id_max < id_low or chunk.id_min >= id_high:
+                continue
+            elif chunk.sorted_by_id_sampled:
+                start = bisect_left(ids, id_low)
+                stop = bisect_left(ids, id_high)
                 block = np.asarray(records[start:stop])
             else:
                 block = np.asarray(records)
@@ -1435,6 +1555,8 @@ class UltrasoundDataset:
             filtered = block[mask]
             if len(filtered):
                 blocks.append(filtered)
+                if chunk.line_x is not None:
+                    line_positions.append(chunk.line_x[start:stop][mask])
 
         if not blocks:
             return {
@@ -1455,11 +1577,17 @@ class UltrasoundDataset:
             if len(blocks) == 1
             else np.concatenate(blocks)
         )
-        order = np.argsort(records["id"], kind="stable")
+        x = (
+            np.concatenate(line_positions) if line_positions else
+            (records["id"].astype(np.float64) - self.joint_id)
+            * self.scale_m_per_unit * self.direction_sign
+        )
+        order = np.argsort(x if line_positions else records["id"], kind="stable")
         records = records[order]
+        x = x[order]
         original_count = len(records)
         decimated = False
-        if original_count > max_records:
+        if max_records is not None and original_count > max_records:
             positions = np.linspace(
                 0,
                 original_count - 1,
@@ -1467,20 +1595,19 @@ class UltrasoundDataset:
                 dtype=np.int64,
             )
             records = records[positions]
+            x = x[positions]
             decimated = True
 
-        x = (
-            records["id"].astype(np.float64) - self.joint_id
-        ) * self.scale_m_per_unit * self.direction_sign
-        depth = records["depth"].astype(np.float64) * 176.0 / 127.0
-        return {
+        depth = records["depth"].astype(np.float64) * self.depth_mm_per_unit
+        payload = {
             "available": True,
             "rawCount": raw_count,
             "count": len(records),
             "originalCountAfterFilter": original_count,
             "decimated": decimated,
-            "x": x.astype(np.float32).tolist(),
+            "x": (x if max_records is None else x.astype(np.float32)).tolist(),
             "depth": depth.astype(np.float32).tolist(),
+            "railBottomDepth": self.rail_bottom_depth,
             "track": records["track"].astype(np.uint8).tolist(),
             "gate": records["gate"].astype(np.uint8).tolist(),
             "id": records["id"].astype(np.uint32).tolist(),
@@ -1488,6 +1615,10 @@ class UltrasoundDataset:
                 {int(value) for value in records["segment"]}
             ),
         }
+        if "amplitude" in records.dtype.names:
+            payload["sourceFormat"] = "dat"
+            payload["amplitude"] = records["amplitude"].tolist()
+        return payload
 
     def assess_joint_candidate(
         self,
@@ -1505,8 +1636,8 @@ class UltrasoundDataset:
         )
         gates = {int(value) for value in payload.get("gate", [])}
         tracks = {int(value) for value in payload.get("track", [])}
-        expected_hit = gates.intersection(JOINT_US_GATES)
-        gate_coverage = len(expected_hit) / max(1, len(JOINT_US_GATES))
+        expected_hit = gates.intersection(self.joint_gates)
+        gate_coverage = len(expected_hit) / max(1, len(self.joint_gates))
         return {
             "available": True,
             "predictedId": int(
@@ -1548,7 +1679,7 @@ class UltrasoundDataset:
         if half_width_m <= 0:
             raise ValueError("超声接头搜索窗口必须大于0")
 
-        expected_gates = tuple(sorted(JOINT_US_GATES))
+        expected_gates = tuple(sorted(self.joint_gates))
         gate_count = len(expected_gates)
         pair_feature_count = gate_count * 2
         track_feature_offset = pair_feature_count
@@ -1803,6 +1934,9 @@ class UltrasoundDataset:
         return {
             "available": True,
             "totalRecords": int(self.manifest.get("totalRecords", 0)),
+            "sourceFormat": self.manifest.get("sourceFormat", "csv"),
+            "lineMileage": self.manifest.get("lineMileage", []),
+            "alignedByLineMileage": self.manifest.get("alignedByLineMileage", False),
             "idMin": self.id_min,
             "idMax": self.id_max,
             "xStartM": x_start,
@@ -1852,6 +1986,7 @@ class ReplayService:
         )
         us_path = resolve_path(us_path_value, config_path.parent)
         us_csv_path_value = self.config.get("ultrasound_csv_dir")
+        us_dat_path_value = self.config.get("ultrasound_dat_path")
         us_csv_path = (
             resolve_path(us_csv_path_value, config_path.parent)
             if us_csv_path_value
@@ -1872,13 +2007,14 @@ class ReplayService:
 
         if progress_callback is not None:
             progress_callback("加载进度 5.0%：正在检查超声二进制缓存")
-        us_path = ensure_binary_data(
-            us_path,
-            us_csv_path,
-            dataset=self.dataset_name,
-            progress_callback=report_ultrasound_progress,
-            stop_callback=stop_callback,
-        )
+        if not us_dat_path_value:
+            us_path = ensure_binary_data(
+                us_path,
+                us_csv_path,
+                dataset=self.dataset_name,
+                progress_callback=report_ultrasound_progress,
+                stop_callback=stop_callback,
+            )
         if progress_callback is not None:
             progress_callback("加载进度 20.0%：开始读取漏磁数据")
         joint_config = dict(self.config.get("joint", {}))
@@ -1905,12 +2041,26 @@ class ReplayService:
         self.us_error: str | None = None
         us_joint_id = int(joint_config.get("us_id", 2794006))
         try:
-            self.us = UltrasoundDataset(
-                data_dir=us_path,
-                scale_m_per_unit=self.scale_m_per_unit,
-                joint_id=us_joint_id,
-                direction_sign=self.direction_sign,
-            )
+            if us_dat_path_value:
+                self.us = UltrasoundDataset.from_dat(
+                    resolve_path(us_dat_path_value, config_path.parent),
+                    self.scale_m_per_unit,
+                    us_joint_id,
+                    self.direction_sign,
+                    # Sample CSV depths are approximately 0.6 times the DAT code.
+                    float(self.config.get("ultrasound_dat_depth_mm_per_unit", 0.6 * 176 / 127)),
+                    progress_callback=progress_callback,
+                    stop_callback=stop_callback,
+                )
+            else:
+                self.us = UltrasoundDataset(
+                    data_dir=us_path,
+                    scale_m_per_unit=self.scale_m_per_unit,
+                    joint_id=us_joint_id,
+                    direction_sign=self.direction_sign,
+                )
+        except DataLoadCancelled:
+            raise
         except Exception as exc:
             self.us_error = str(exc)
             self.mfl.warnings.append(
@@ -1924,6 +2074,23 @@ class ReplayService:
         else:
             if progress_callback is not None:
                 progress_callback("加载进度 95.0%：超声数据索引已建立")
+
+        if (
+            self.us is not None
+            and self.us.manifest.get("sourceFormat") == "dat"
+            and self.config.get("align_ultrasound_by_line_mileage")
+        ):
+            segment = self.mfl.joint_segment
+            mileage = read_mfl_work_mileage(segment.path / "workparaminfo.dat")
+            if not mileage.get("available"):
+                raise ValueError("漏磁接头所在段缺少线路里程标定")
+            mileage_direction = int(mileage["directionSign"])
+            origin = (
+                float(mileage["startKm"]) * 1000
+                + (self.mfl.joint_global_units - segment.global_start_units)
+                * self.scale_m_per_unit * mileage_direction
+            )
+            self.us.align_to_line_mileage(origin, mileage_direction * self.direction_sign)
 
         ranges = [self.mfl.relative_range()]
         if self.us is not None:

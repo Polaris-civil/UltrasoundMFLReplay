@@ -563,7 +563,7 @@
         if (x < metrics.left || x > metrics.left + metrics.plotWidth) {
           continue;
         }
-        var depth = clamp(Number(depthValues[i]) * 176 / 127, 0, 176);
+        var depth = clamp(Number(depthValues[i]), 0, depthMax);
         var bandTop = metrics.top + bandIndex * bandHeight;
         var y = bandTop + 24 + (depth / depthMax) * Math.max(1, bandHeight - 38);
         ctx.fillStyle = gateColor(Number(gateValues[i]));

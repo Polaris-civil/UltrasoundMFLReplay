@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import csv
 import math
+import os
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -22,11 +24,41 @@ import numpy as np
 MODEL_ANOMALY_CODE = "model_anomaly"
 MODEL_ANOMALY_NAME = "模型异常候选"
 MODEL_ANOMALY_COLOR = "#FF66B3"
+ULTRASOUND_SCAN_METHOD = "ultrasound_feature_scan"
 FREQUENCY_HINTS = {
     "vibration_interference": ("振动干扰", "#FFB000"),
     "weld": ("焊缝", "#B56CFF"),
     "suspected_oblique_crack": ("疑似斜裂纹", "#FF507A"),
 }
+ULTRASOUND_FEATURES = {
+    "ultrasound_weld": FREQUENCY_HINTS["weld"],
+    "suspected_oblique_crack": FREQUENCY_HINTS["suspected_oblique_crack"],
+    "rail_joint": ("接头", "#54D4F4"),
+    "rail_hole": ("轨道孔", "#83DC78"),
+}
+
+
+def write_scan_results(
+    output_path: Path, fields: tuple[str, ...], events: list[dict],
+    dataset: str, check_stop: Callable[[], None],
+) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=output_path.parent, suffix=".tmp", delete=False,
+            encoding="utf-8-sig", newline="",
+        ) as stream:
+            temporary_path = Path(stream.name)
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            for row in events:
+                writer.writerow(dict(row, dataset=dataset))
+        check_stop()
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _int_value(row: dict[str, str], key: str) -> int:
@@ -80,7 +112,9 @@ class ModelResultStore:
                 raise ValueError(
                     "模型结果缺少 predicted_label 或 peak_anomaly_score 字段"
                 )
-            if "frequency_hint" in fields:
+            if {"feature", "us_track", "x_start_m", "x_end_m"} <= fields:
+                self.format_name = "超声特征候选"
+            elif "frequency_hint" in fields:
                 self.format_name = "滑动窗口频率提示（暂定）"
             else:
                 self.format_name = (
@@ -90,6 +124,11 @@ class ModelResultStore:
                 )
             for row_number, row in enumerate(reader, 1):
                 row_dict = dict(row)
+                if row_dict.get("method") == ULTRASOUND_SCAN_METHOD:
+                    prediction = self._convert_ultrasound_row(row_dict)
+                    if prediction is not None:
+                        self.predictions.append(prediction)
+                    continue
                 pending_rows.append((row_dict, row_number, classified))
                 try:
                     start_record = _int_value(row_dict, "start_record")
@@ -150,6 +189,27 @@ class ModelResultStore:
                 str(item["prediction_id"]),
             )
         )
+
+    @staticmethod
+    def _convert_ultrasound_row(row: dict[str, str]) -> dict[str, Any] | None:
+        track = row.get("us_track")
+        feature = row.get("feature")
+        start = _float_value(row, "x_start_m", math.nan)
+        end = _float_value(row, "x_end_m", math.nan)
+        if track not in {"0", "1"} or not math.isfinite(start) or not math.isfinite(end) or start > end:
+            return None
+        if feature not in ULTRASOUND_FEATURES:
+            return None
+        name, color = ULTRASOUND_FEATURES[feature]
+        return {
+            "prediction_id": row.get("event_id") or f"US-{track}-{start}",
+            "label": MODEL_ANOMALY_CODE, "label_name": name + "候选", "is_anomaly": True,
+            "scope": "all", "us_track": int(track), "x_start_m": start, "x_end_m": end,
+            "depth_top_fraction": _float_value(row, "depth_top_fraction", 0.0),
+            "depth_bottom_fraction": _float_value(row, "depth_bottom_fraction", 1.0),
+            "score": _float_value(row, "peak_anomaly_score"), "reason": row.get("candidate_reason", ""),
+            "source_row": row, "color": color, "frequency_hint": "",
+        }
 
     def _convert_row(
         self,

@@ -12,7 +12,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
@@ -79,7 +79,9 @@ from annotation_store import (
     ANNOTATION_LABELS,
     AnnotationStore,
 )
-from model_result_store import ModelResultStore
+from model_result_store import ModelResultStore, ULTRASOUND_FEATURES
+from spatial_band_detector import scan_candidates
+from ultrasound_feature_detector import scan_ultrasound_features
 from version_update import (
     APP_VERSION,
     DEFAULT_GITHUB_REPOSITORY,
@@ -736,7 +738,6 @@ def gate_display_color(gate: int) -> QColor:
 
 def gate_marker_path(shape: str, size: float) -> QPainterPath:
     """Build one of the four vector Gate outlines used by the US viewer."""
-    size = max(6.0, float(size))
     path = QPainterPath()
     if shape == "long":
         path.addRoundedRect(QRectF(-0.28 * size, -0.50 * size, 0.56 * size, size), 0.10 * size, 0.10 * size)
@@ -770,7 +771,7 @@ def official_gate_pixmap(gate: int, size: float, ratio: float) -> Optional[QPixm
     if gate not in OFFICIAL_GATE_ICONS:
         return None
     ratio = max(1.0, float(ratio))
-    logical_size = max(6, round(float(size)))
+    logical_size = max(1, round(float(size)))
     key = (gate, logical_size, ratio)
     if key not in _OFFICIAL_GATE_PIXMAPS:
         root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -806,13 +807,12 @@ def draw_gate_marker(
         painter.drawPixmap(QPointF(float(x) - width / 2, float(y) - height / 2), image)
         return
     shape, _color, angle = gate_style(gate)
-    size = max(6.0, float(size))
     path = gate_marker_path(shape, size)
     color = gate_display_color(gate)
     fill = QColor(color)
     fill.setAlpha(205)
-    outer_pen = QPen(QColor("#02080D"), max(1.4, size * 0.17), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    inner_pen = QPen(color, max(0.9, size * 0.095), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    outer_pen = QPen(QColor("#02080D"), size * 0.17, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    inner_pen = QPen(color, size * 0.095, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
 
     painter.save()
     painter.translate(float(x), float(y))
@@ -997,10 +997,48 @@ def format_cursor_signal_value(value: Any) -> str:
     return f"{numeric:.3f}" if math.isfinite(numeric) else "—"
 
 
-def color_with_alpha(color: QColor, alpha: int) -> QColor:
-    copied = QColor(color)
-    copied.setAlpha(alpha)
-    return copied
+class BandScanWorker(QThread):
+    progress = pyqtSignal(str)
+    ready = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        service: ReplayService,
+        output_path: Path,
+        replay_range: Optional[tuple[float, float]],
+        mode: str = "frequency",
+        ultrasound_offset: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.service = service
+        self.output_path = output_path
+        self.replay_range = replay_range
+        self.mode = mode
+        self.ultrasound_offset = ultrasound_offset
+
+    def run(self) -> None:
+        try:
+            options = dict(replay_range=self.replay_range,
+                           stop_requested=self.isInterruptionRequested,
+                           progress=self.progress.emit)
+            if self.mode == "ultrasound":
+                ultrasound = self.service.us
+                if ultrasound is None:
+                    raise ValueError("当前数据集没有可用的超声数据")
+                scan_ultrasound_features(ultrasound, self.service.dataset_name, self.output_path,
+                                         ultrasound_offset=self.ultrasound_offset,
+                                         **options)
+            else:
+                scan_candidates(self.service.mfl, self.service.dataset_name,
+                                self.output_path, **options)
+            if not self.isInterruptionRequested():
+                mfl = None if self.mode == "ultrasound" else self.service.mfl
+                self.ready.emit(ModelResultStore(self.output_path, mfl))
+        except DataLoadCancelled:
+            pass
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class DataWorker(QThread):
@@ -1259,18 +1297,21 @@ class PlotCanvas(QWidget):
             event.accept()
             return
         if (
-            event.button() == Qt.LeftButton
+            (event.button() == Qt.LeftButton or (
+                event.button() == Qt.RightButton and self.owner.annotation_mode
+                and self.owner.annotation_scope_mode_combo.currentData() == "mouse"))
             and self is getattr(self.owner, "mfl_plot", None)
             and plot_left <= event.x() <= plot_right
         ):
             x_value = self.pixel_to_x(event.x(), geometry)
-            saved_annotation = self.owner.annotation_at_x(x_value)
+            scope = "left" if event.button() == Qt.LeftButton else "right"
+            saved_annotation = self.owner.annotation_at_x(x_value, scope if self.owner.annotation_scope_mode_combo.currentData() == "mouse" else self.owner.annotation_side_at_y(event.y(), geometry))
             if saved_annotation is not None:
                 self.owner.load_annotation_for_edit(saved_annotation)
                 event.accept()
                 return
             if self.owner.annotation_mode:
-                self.owner.begin_annotation_drag(x_value)
+                self.owner.begin_annotation_drag(x_value, scope)
                 event.accept()
                 return
         if (
@@ -1280,11 +1321,18 @@ class PlotCanvas(QWidget):
             and plot_left <= event.x() <= plot_right
             and geometry["top"] <= event.y() <= geometry["top"] + geometry["plot_height"]
         ):
-            model_prediction = self.owner.model_prediction_at_x(
-                self.pixel_to_x(event.x(), geometry)
-            )
-            if model_prediction is not None:
-                self.owner.select_model_prediction(model_prediction)
+            is_ultrasound = isinstance(self, UltrasoundPlot)
+            track = self.track_at_y(event.y(), geometry) if is_ultrasound else None
+            marker = self.owner.marker_prediction_at_x(self.pixel_to_x(event.x(), geometry),
+                                                       plot_kind="ultrasound" if is_ultrasound else "mfl",
+                                                       ultrasound_track=track)
+            if marker is not None:
+                prediction, is_scan = marker
+                if is_scan:
+                    row = self.owner.band_scan_predictions.index(prediction)
+                    self.owner.select_band_scan_row(row, center=False)
+                else:
+                    self.owner.select_model_prediction(prediction)
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -1294,7 +1342,7 @@ class PlotCanvas(QWidget):
         plot_left = geometry["left"]
         plot_right = plot_left + geometry["plot_width"]
         if (
-            event.button() == Qt.LeftButton
+            event.button() in (Qt.LeftButton, Qt.RightButton)
             and self is getattr(self.owner, "mfl_plot", None)
             and self.owner.annotation_mode
             and self.owner.annotation_drag_start_x is not None
@@ -1334,93 +1382,239 @@ class PlotCanvas(QWidget):
 
 
 class UltrasoundPlot(PlotCanvas):
+    # Positions in the original RFRP drawing coordinate system, not millimetres.
+    REFERENCE_HEIGHT = 200.0
+    REFERENCE_LINES = (0, 40, 174, 200)
+    GUIDE_LINES = (16, 110, 185)
+    UNDER_RAIL_SPACE = 20.0
+    TRACK_GAP_FRACTION = 72.0 / 296.0
+    DEFAULT_MARKER_SIZE = 12
+    MARKER_REFERENCE_WIDTH = 700.0
+    MARKER_REFERENCE_HEIGHT = 170.0
+    FOOT_ECHO_SPACING = 6
+    # The DAT channel codes and the exported CSV GateNo use different numbering.
+    DAT_FOOT_ECHOES = {6: -1, 14: 1}
+    CSV_FOOT_ECHOES = {19: -1, 20: 1}
+    # RFRP places these loss markers at 0, 2, 4 and 6 px from the rail foot.
+    DAT_BOTTOM_LOSS = {1: (0, "#f5f5f5"), 9: (2, "#80a0c0"),
+                       16: (4, "#ffff00"), 23: (6, "#33cc66")}
+    CSV_BOTTOM_LOSS = {6: DAT_BOTTOM_LOSS[1], 12: DAT_BOTTOM_LOSS[9],
+                       15: DAT_BOTTOM_LOSS[16], 18: DAT_BOTTOM_LOSS[23]}
+
+    def marker_size_for(self, geometry: dict[str, float]) -> float:
+        # Use the drawable area so resizing the window or moving either
+        # splitter rescales symbols. The spin box sets the reference size.
+        width_scale = geometry["plot_width"] / self.MARKER_REFERENCE_WIDTH
+        height_scale = geometry["plot_height"] / self.MARKER_REFERENCE_HEIGHT
+        scale = clamp((width_scale * height_scale) ** 0.25, 0.75, 1.6)
+        return self.owner.ultrasound_marker_size * scale
+
+    def track_bands(self, geometry: dict[str, float]) -> dict[int, tuple[float, float]]:
+        tracks = sorted(self.owner.selected_tracks(), reverse=True)
+        height = geometry["plot_height"]
+        gap = height * self.TRACK_GAP_FRACTION if len(tracks) > 1 else 0.0
+        band = (height - gap) / max(1, len(tracks))
+        return {track: (geometry["top"] + index * (band + gap), band)
+                for index, track in enumerate(tracks)}
+
+    def track_at_y(self, y: float, geometry: dict[str, float]) -> Optional[int]:
+        bands = list(self.track_bands(geometry).items())
+        for index, (track, (top, height)) in enumerate(bands):
+            bottom = top + height + self.UNDER_RAIL_SPACE
+            if index + 1 < len(bands):
+                bottom = min(bottom, bands[index + 1][1][0] - 1)
+            if top <= y <= bottom:
+                return track
+        return None
+
+    @staticmethod
+    def rail_section_path() -> QPainterPath:
+        path = QPainterPath()
+        path.moveTo(2, 199)
+        path.lineTo(2, 187)
+        path.cubicTo(2, 181, 26, 181, 37, 174)
+        path.cubicTo(47, 168, 45, 146, 45, 125)
+        path.lineTo(44, 83)
+        path.cubicTo(44, 65, 42, 57, 36, 51)
+        path.lineTo(27, 45)
+        path.lineTo(27, 27)
+        path.cubicTo(27, 7, 32, 1, 46, 1)
+        path.lineTo(55, 1)
+        path.cubicTo(69, 1, 74, 7, 74, 27)
+        path.lineTo(74, 45)
+        path.lineTo(65, 51)
+        path.cubicTo(59, 57, 57, 65, 57, 83)
+        path.lineTo(56, 125)
+        path.cubicTo(56, 146, 54, 168, 64, 174)
+        path.cubicTo(75, 181, 99, 181, 99, 187)
+        path.lineTo(99, 199)
+        path.closeSubpath()
+        return path
+
+    def draw_reference_grid(
+        self,
+        painter: QPainter,
+        geometry: dict[str, float],
+        band_top: float,
+        band_height: float,
+        track: int,
+        divisions: int,
+        rail_section: QPainterPath,
+    ) -> None:
+        plot_left = geometry["left"]
+        plot_right = plot_left + geometry["plot_width"]
+        band_bottom = band_top + band_height
+        major_pen = QPen(QColor("#c8c800"), 1.0)
+        minor_pen = QPen(QColor("#a0a000"), 1.0, Qt.CustomDashLine)
+        minor_pen.setDashPattern([3.0, 3.0])
+        guide_pen = QPen(QColor("#32647c"), 1.0, Qt.CustomDashLine)
+        guide_pen.setDashPattern([3.0, 3.0])
+        reference_pen = QPen(QColor("#9fe8ec"), 1.0)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        for index in range(divisions * 2 + 1):
+            x = round(plot_left + index * geometry["plot_width"] / (divisions * 2))
+            major = index % 2 == 0
+            painter.setPen(major_pen if major else minor_pen)
+            painter.drawLine(QPointF(x, band_top), QPointF(x, band_bottom + (6 if major else 0)))
+
+        for levels, pen in ((self.GUIDE_LINES, guide_pen), (self.REFERENCE_LINES, reference_pen)):
+            painter.setPen(pen)
+            for level in levels:
+                y = round(band_top + level / self.REFERENCE_HEIGHT * band_height)
+                painter.drawLine(QPointF(0, y), QPointF(plot_right, y))
+
+        painter.setPen(QColor("#f5f5f5"))
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.drawText(QRectF(3, band_top - 15, plot_left - 6, 14),
+                         Qt.AlignLeft | Qt.AlignVCenter, "下股" if track == 0 else "上股")
+
+        outline_pen = QPen(QColor("#f5f5f5"), 1.0)
+        outline_pen.setCosmetic(True)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(outline_pen)
+        outline_width = min(plot_left - 5, band_height * 0.89)
+        painter.translate(2.0, band_top)
+        painter.scale(outline_width / 100.0, band_height / self.REFERENCE_HEIGHT)
+        painter.drawPath(rail_section)
+        painter.restore()
+
+    def draw_distance_scale(
+        self,
+        painter: QPainter,
+        geometry: dict[str, float],
+        divisions: int,
+        x_start: float,
+        x_end: float,
+    ) -> None:
+        x = geometry["left"]
+        division_width = geometry["plot_width"] / divisions
+        division_distance = (x_end - x_start) / divisions
+        axis_y = geometry["top"] + geometry["plot_height"]
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setFont(QFont("Segoe UI", 8))
+        painter.setPen(QColor("#78909e"))
+        for index in range(divisions + 1):
+            label_x = x + index * division_width
+            mileage = self.owner.format_display_mileage(x_start + index * division_distance)
+            painter.drawText(QRectF(label_x - 60, axis_y + self.UNDER_RAIL_SPACE + 1, 120, 16),
+                             Qt.AlignCenter, mileage)
+
+        if len(self.owner.measure_points) < 2:
+            y = self.height() - 6.0
+            painter.setPen(QPen(QColor("#c8c800"), 1.0))
+            painter.drawLine(QPointF(x, y), QPointF(x + division_width, y))
+            for index in range(5):
+                tick_x = round(x + index * division_width / 4.0)
+                tick_height = 7.0 if index in (0, 4) else 3.0
+                painter.drawLine(QPointF(tick_x, y), QPointF(tick_x, y - tick_height))
+            painter.setPen(QColor("#9fe8ec"))
+            painter.drawText(QRectF(x, y - 20, division_width, 16), Qt.AlignCenter,
+                             f"{division_distance:.1f}m")
+        painter.restore()
+
+    def draw_rail_foot_echoes(
+        self,
+        painter: QPainter,
+        groups: dict[tuple[int, int], list[tuple[int, int, int, int, str]]],
+        marker_size: float,
+    ) -> None:
+        # Keep nearby echoes distinct without hiding more returns when the
+        # user changes only the glyph size.
+        half_width = marker_size * 0.375
+        half_height = marker_size * 0.25
+        edge = marker_size * 0.25
+        spacing = self.FOOT_ECHO_SPACING
+        painter.save()
+        painter.setBrush(Qt.NoBrush)
+        for marks in groups.values():
+            occupied: set[int] = set()
+            for x, y, direction, strength, color in sorted(marks, key=lambda mark: -mark[3]):
+                if x in occupied:
+                    continue
+                occupied.update(range(x - spacing, x + spacing + 1))
+                painter.setPen(QPen(QColor(color), marker_size * 0.125))
+                if direction:
+                    dy = direction * half_height
+                    painter.drawPolygon(QPolygonF([
+                        QPointF(x - half_width, y + dy),
+                        QPointF(x - half_width + edge, y + dy),
+                        QPointF(x + half_width, y - dy),
+                        QPointF(x + half_width - edge, y - dy),
+                    ]))
+                else:
+                    painter.drawLine(QPointF(x - marker_size * 0.125, y),
+                                     QPointF(x + marker_size * 0.125, y))
+        painter.restore()
+
     def paintEvent(self, event: Any) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
-        painter.fillRect(self.rect(), QColor("#07111b"))
+        painter.fillRect(self.rect(), Qt.black)
         geometry = self.geometry_info()
         x_start, x_end = self.owner.view_range()
 
-        self.owner.draw_x_grid(painter, geometry, draw_labels=True)
+        track_bands = self.track_bands(geometry)
+        tracks = tuple(track_bands)
+        marker_size = self.marker_size_for(geometry)
+        # The reference view reserves 72 of its 296 plot rows between the bands.
+        track_gap = geometry["plot_height"] * self.TRACK_GAP_FRACTION
 
-        tracks = sorted(self.owner.selected_tracks(), reverse=True)
-        band_count = max(1, len(tracks))
-        track_gap = (
-            min(24.0, max(14.0, geometry["plot_height"] * 0.06))
-            if band_count > 1
-            else 0.0
-        )
-        band_height = max(
-            1.0,
-            (geometry["plot_height"] - track_gap * (band_count - 1)) / band_count,
-        )
-
-        def band_top_for(index: int) -> float:
-            return geometry["top"] + index * (band_height + track_gap)
-
-        painter.save()
-        painter.setFont(QFont("Segoe UI", 9))
-        for band_index, track in enumerate(tracks):
-            band_top = band_top_for(band_index)
-            band_bottom = band_top + band_height
-            track_base = QColor("#5bd7e5") if track == 0 else QColor("#ffad68")
-            painter.fillRect(
-                QRectF(geometry["left"], band_top, geometry["plot_width"], band_height),
-                color_with_alpha(track_base, 13),
+        divisions = max(1, min(5, int(geometry["plot_width"] / 74.0)))
+        rail_section = self.rail_section_path()
+        for track, (band_top, band_height) in track_bands.items():
+            self.draw_reference_grid(
+                painter, geometry, band_top, band_height,
+                track, divisions, rail_section,
             )
-            painter.setPen(QPen(QColor("#294252"), 1))
-            painter.drawLine(
-                QPointF(geometry["left"], band_bottom),
-                QPointF(geometry["left"] + geometry["plot_width"], band_bottom),
-            )
-            painter.setPen(track_base)
-            painter.drawText(
-                QRectF(4, band_top + 2, geometry["left"] - 12, 18),
-                Qt.AlignRight | Qt.AlignTop,
-                "下股" if track == 0 else "上股",
-            )
-
-            if band_index < band_count - 1:
-                separator_y = band_bottom + track_gap / 2.0
-                painter.setPen(QPen(QColor("#385462"), 1, Qt.DashLine))
-                painter.drawLine(
-                    QPointF(geometry["left"], separator_y),
-                    QPointF(geometry["left"] + geometry["plot_width"], separator_y),
-                )
-
-            last_depth_label_y = -1e9
-            for depth in (0, 48.5, 145.5, 176):
-                y = band_top + 22 + depth / DEPTH_MAX_MM * max(1.0, band_height - 34)
-                painter.setPen(QPen(QColor("#FFFFFF"), 1, Qt.SolidLine))
-                painter.drawLine(
-                    QPointF(geometry["left"], y),
-                    QPointF(geometry["left"] + geometry["plot_width"], y),
-                )
-                painter.setPen(QColor("#FFFFFF"))
-                if y - last_depth_label_y < painter.fontMetrics().height() + 2:
-                    continue
-                last_depth_label_y = y
-                painter.drawText(
-                    QRectF(23, y - 7, 50, 15),
-                    Qt.AlignRight | Qt.AlignVCenter,
-                    str(depth),
-                )
-        painter.restore()
-        self.owner.draw_model_predictions(painter, geometry, "ultrasound")
+        self.owner.draw_prediction_markers(painter, geometry, "ultrasound")
 
         data = self.owner.data.get("ultrasound", {}) if self.owner.data else {}
         count = int(data.get("count", 0) or 0)
         xs = data.get("x", [])
         depths = data.get("depth", [])
+        rail_bottom_depth = float(data.get("railBottomDepth", DEPTH_MAX_MM))
         data_tracks = data.get("track", [])
         gates = data.get("gate", [])
-        track_bands = {track: index for index, track in enumerate(tracks)}
+        amplitudes = data.get("amplitude", [])
+        raw_dat = data.get("sourceFormat") == "dat"
+        foot_echoes = self.DAT_FOOT_ECHOES if raw_dat else self.CSV_FOOT_ECHOES
+        bottom_loss = self.DAT_BOTTOM_LOSS if raw_dat else self.CSV_BOTTOM_LOSS
+        band_limits = {
+            track: band_top + band_height + (
+                min(self.UNDER_RAIL_SPACE, track_gap / 2.0)
+                if track != tracks[-1] else self.UNDER_RAIL_SPACE
+            )
+            for track, (band_top, band_height) in track_bands.items()
+        }
 
         marker_key = (id(self.owner.data), self.owner.view_range(),
                       self.width(), self.height(), self.devicePixelRatioF(),
-                      tuple(tracks), tuple(self.owner.selected_gates() or []),
-                      self.owner.ultrasound_marker_size, self.owner.us_alignment_offset_m)
+                      tracks, tuple(self.owner.selected_gates() or []),
+                      marker_size, self.owner.us_alignment_offset_m)
         if getattr(self, "_marker_layer_key", None) != marker_key:
             ratio = self.devicePixelRatioF()
             layer = QPixmap(round(self.width() * ratio), round(self.height() * ratio))
@@ -1431,7 +1625,6 @@ class UltrasoundPlot(PlotCanvas):
             if count and tracks:
                 # Vector markers are intentionally more expressive than the old
                 # 3 px squares.  Cap their count so a wide window remains smooth.
-                marker_size = self.owner.ultrasound_marker_size
                 us_offset_m = self.owner.us_alignment_offset_m
                 # The payload keeps the original synchronized coordinates. Apply
                 # the live calibration only while drawing so an offset change is
@@ -1444,26 +1637,48 @@ class UltrasoundPlot(PlotCanvas):
                 visible_stop = min(visible_stop, count, len(xs))
                 visible_count = max(0, visible_stop - visible_start)
                 stride = max(1, math.ceil(visible_count / 12000))
+                marker_padding = marker_size / 2.0 + 1.0
+                loss_lane_scale = clamp(marker_size / 8.0, 1.0, 2.0)
                 marker_painter.save()
                 marker_painter.setClipRect(
                     QRectF(
                         geometry["left"],
-                        geometry["top"],
+                        geometry["top"] - marker_padding,
                         geometry["plot_width"],
-                        geometry["plot_height"],
+                        geometry["plot_height"] + marker_padding + self.UNDER_RAIL_SPACE,
                     )
                 )
-                for index in range(visible_start, visible_stop, stride):
+                foot_marks: dict[tuple[int, int], list[tuple[int, int, int, int, str]]] = {}
+                for index in range(visible_start, visible_stop):
+                    gate = int(gates[index]) if index < len(gates) else 0
+                    direction = foot_echoes.get(gate, 0)
+                    loss = bottom_loss.get(gate)
+                    if not (direction or loss) and (index - visible_start) % stride:
+                        continue
                     track = int(data_tracks[index])
-                    band_index = track_bands.get(track)
-                    if band_index is None:
+                    if track not in track_bands:
                         continue
                     x = self.x_to_pixel(float(xs[index]) + us_offset_m, geometry)
-                    band_top = band_top_for(band_index)
-                    depth = clamp(float(depths[index]) * 176.0 / 127.0, 0.0, 176.0)
-                    y = band_top + 22 + depth / DEPTH_MAX_MM * max(1.0, band_height - 34)
-                    gate = int(gates[index]) if index < len(gates) else 0
+                    band_top, band_height = track_bands[track]
+                    # Depths beyond the rail-foot reference continue into the
+                    # space below each band in the original B-scan.
+                    y = band_top + float(depths[index]) / rail_bottom_depth * band_height
+                    loss_lane = -1
+                    if loss is not None:
+                        loss_lane, color = loss
+                        y = band_top + band_height + loss_lane * loss_lane_scale
+                    elif direction:
+                        color = "#e02040" if direction < 0 else "#f5f5f5"
+                    if y > band_limits[track]:
+                        continue
+                    if direction or loss is not None:
+                        strength = int(amplitudes[index]) if index < len(amplitudes) else 0
+                        foot_marks.setdefault((track, loss_lane), []).append(
+                            (round(x), round(y), direction, strength, color)
+                        )
+                        continue
                     draw_gate_marker(marker_painter, x, y, gate, marker_size)
+                self.draw_rail_foot_echoes(marker_painter, foot_marks, marker_size)
                 marker_painter.restore()
 
             marker_painter.end()
@@ -1485,6 +1700,7 @@ class UltrasoundPlot(PlotCanvas):
                 painter.fontMetrics().elidedText("当前窗口没有符合筛选条件的超声事件", Qt.ElideRight, int(geometry["plot_width"])),
             )
 
+        self.draw_distance_scale(painter, geometry, divisions, x_start, x_end)
         self.owner.draw_cursor(painter, geometry)
         self.owner.draw_measurement(painter, geometry)
         painter.end()
@@ -1760,7 +1976,7 @@ class MflPlot(PlotCanvas):
             )
         painter.restore()
         has_data = False
-        self.owner.draw_model_predictions(painter, geometry, "mfl")
+        self.owner.draw_prediction_markers(painter, geometry, "mfl")
         self.owner.draw_saved_annotations(painter, geometry)
         painter.save()
         painter.setClipRect(
@@ -2014,6 +2230,11 @@ class ReplayWindow(QMainWindow):
             tuple[Path, str, Path, AnnotationStore, list[dict[str, Any]]]
         ] = None
         self._stopping_worker: Optional[DataWorker] = None
+        self.band_scan_worker: Optional[BandScanWorker] = None
+        self.band_scan_cancelled = False
+        self.band_scan_result_path: Optional[Path] = None
+        self.band_scan_stores: dict[str, ModelResultStore] = {}
+        self.band_scan_predictions: list[dict[str, Any]] = []
         self.annotation_store = AnnotationStore(self.config_path)
         self.annotation_groups: list[dict[str, Any]] = (
             self.annotation_store.load_event_groups()
@@ -2064,7 +2285,7 @@ class ReplayWindow(QMainWindow):
         self.mfl_background_mode = "light"
         # Keep Gate markers readable without letting a dense event cluster
         # dominate the ultrasound plot.
-        self.ultrasound_marker_size = 8.0
+        self.ultrasound_marker_size = UltrasoundPlot.DEFAULT_MARKER_SIZE
         self.window_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self.request_key_by_serial: dict[int, tuple[Any, ...]] = {}
         self.pending_request_keys: set[tuple[Any, ...]] = set()
@@ -2171,6 +2392,11 @@ class ReplayWindow(QMainWindow):
             shortcut.setWhatsThis("保存当前异常标注")
             shortcut.activated.connect(self.save_annotation_shortcut)
             self._annotation_shortcuts.append(shortcut)
+
+        shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self)
+        shortcut.setContext(Qt.ApplicationShortcut)
+        shortcut.activated.connect(self.delete_annotation_shortcut)
+        self._annotation_shortcuts.append(shortcut)
 
     def _handle_navigation_shortcut(
         self,
@@ -2589,12 +2815,13 @@ class ReplayWindow(QMainWindow):
         self.mileage_source_combo = QComboBox()
         self.mileage_source_combo.addItem("接头相对里程", "relative")
         self.mileage_source_combo.addItem("线路里程（公里+米）", "dat")
+        self.mileage_source_combo.addItem("超声 DAT 线路里程", "ultrasound_dat")
         self.mileage_source_combo.setToolTip(
             "读取各 EX 段 workparaminfo.dat 的起始公里数和增减里程方向，"
             "叠加本段 index 增量 × 标定比例。跳转起点仍使用接头相对里程。"
         )
         saved_source = _read_json_config(self.config_path).get("mileage_display", "relative")
-        self.mileage_source_combo.setCurrentIndex(1 if saved_source == "dat" else 0)
+        self.mileage_source_combo.setCurrentIndex(max(0, self.mileage_source_combo.findData(saved_source)))
         self.mileage_source_combo.currentIndexChanged.connect(self.on_mileage_source_changed)
         control_layout.addWidget(QLabel("里程显示"), 9, 0)
         control_layout.addWidget(self.mileage_source_combo, 9, 1, 1, 3)
@@ -2608,6 +2835,11 @@ class ReplayWindow(QMainWindow):
         self.line_mileage_edit.returnPressed.connect(self.jump_to_line_mileage)
         control_layout.addWidget(self.line_mileage_edit, 10, 0, 1, 3)
         control_layout.addWidget(self.line_mileage_jump_button, 10, 3)
+        self.mileage_editors = [self.line_mileage_edit]
+        self.mileage_wheel_sets = []
+        self._syncing_mileage = False
+        self.line_mileage_edit.textEdited.connect(lambda text: self.sync_mileage_text(text))
+        control_layout.addWidget(self.make_mileage_wheels(), 11, 0, 1, 4)
         side_layout.addWidget(control_group)
         filter_group = QGroupBox("\u8d85\u58f0\u7b5b\u9009")
         filter_layout = QVBoxLayout(filter_group)
@@ -2681,13 +2913,25 @@ class ReplayWindow(QMainWindow):
         self.marker_size_combo = QSpinBox()
         self.marker_size_combo.setRange(6, 20)
         self.marker_size_combo.setSingleStep(1)
-        self.marker_size_combo.setValue(8)
+        self.marker_size_combo.setValue(UltrasoundPlot.DEFAULT_MARKER_SIZE)
         self.marker_size_combo.setSuffix(" px")
+        self.marker_size_combo.setToolTip("设置超声回波的基准大小，实际大小随绘图区缩放。")
         self.marker_size_combo.setEnabled(False)
         display_layout.addWidget(self.marker_size_combo, 2, 1)
         self.gate_legend_button = QPushButton("\u67e5\u770b\u8d85\u58f0\u6807\u8bb0\u5bf9\u7167\u8868")
         self.gate_legend_button.setEnabled(False)
         display_layout.addWidget(self.gate_legend_button, 3, 0, 1, 2)
+        self.ultrasound_mfl_overlay = QCheckBox("在超声图显示漏磁候选")
+        self.ultrasound_mfl_overlay.setChecked(True)
+        self.ultrasound_mfl_overlay.toggled.connect(self.refresh_band_scan_markers)
+        display_layout.addWidget(self.ultrasound_mfl_overlay, 4, 0, 1, 2)
+        self.ultrasound_overlay_rail = QComboBox()
+        self.ultrasound_overlay_rail.addItem("按数据集股别配置", "dataset")
+        self.ultrasound_overlay_rail.addItem("上股对应漏磁左侧", "left")
+        self.ultrasound_overlay_rail.addItem("上股对应漏磁右侧", "right")
+        self.ultrasound_overlay_rail.setToolTip("股别未确认时，单侧漏磁候选不会叠加到超声图。")
+        self.ultrasound_overlay_rail.currentIndexChanged.connect(self.refresh_band_scan_markers)
+        display_layout.addWidget(self.ultrasound_overlay_rail, 5, 0, 1, 2)
         side_layout.addWidget(display_group)
         alignment_group = QGroupBox("\u540c\u6b65\u6821\u51c6")
         alignment_layout = QGridLayout(alignment_group)
@@ -2843,6 +3087,68 @@ class ReplayWindow(QMainWindow):
         model_layout.addWidget(self.model_result_open_button, 5, 0, 1, 3)
         side_layout.addWidget(model_group)
 
+        band_scan_group = QGroupBox("特征扫描")
+        band_scan_layout = QVBoxLayout(band_scan_group)
+        band_scan_layout.setContentsMargins(8, 14, 8, 8)
+        band_scan_layout.setSpacing(6)
+        self.band_scan_mode = QComboBox()
+        self.band_scan_mode.addItem("焊缝与振动（漏磁频带）", "frequency")
+        self.band_scan_mode.addItem("超声特征扫描", "ultrasound")
+        self.band_scan_mode.setItemData(1, "一次扫描焊缝、斜裂纹、接头和轨道孔。", Qt.ToolTipRole)
+        self.band_scan_mode.setAccessibleName("扫描类型")
+        band_scan_layout.addWidget(self.band_scan_mode)
+        self.band_scan_scope = QComboBox()
+        self.band_scan_scope.addItem("从当前起点向前扫描 1 km", "kilometer")
+        self.band_scan_scope.addItem("当前回放窗口", "window")
+        self.band_scan_scope.addItem("自定义范围", "custom")
+        self.band_scan_scope.addItem("整条漏磁数据", "all")
+        self.band_scan_scope.setEnabled(False)
+        band_scan_layout.addWidget(self.band_scan_scope)
+        self.band_scan_mode.currentIndexChanged.connect(self.update_scan_range_limits)
+
+        self.band_scan_bounds = QWidget()
+        bounds_layout = QGridLayout(self.band_scan_bounds)
+        bounds_layout.setContentsMargins(0, 0, 0, 0)
+        bounds_layout.setSpacing(6)
+        bounds_layout.addWidget(QLabel("接头相对里程"), 0, 0, 1, 2)
+        self.band_scan_start_spin = QDoubleSpinBox()
+        self.band_scan_end_spin = QDoubleSpinBox()
+        for row, (label, spin) in enumerate((
+            ("起点", self.band_scan_start_spin),
+            ("终点", self.band_scan_end_spin),
+        ), 1):
+            spin.setDecimals(3)
+            spin.setSingleStep(1.0)
+            spin.setSuffix(" m")
+            spin.setAccessibleName(f"频带扫描{label}接头相对里程")
+            bounds_layout.addWidget(QLabel(label), row, 0)
+            bounds_layout.addWidget(spin, row, 1)
+        self.band_scan_use_window_button = QPushButton("填入当前窗口")
+        bounds_layout.addWidget(self.band_scan_use_window_button, 3, 0, 1, 2)
+        self.band_scan_bounds.setEnabled(False)
+        self.band_scan_bounds.setVisible(False)
+        band_scan_layout.addWidget(self.band_scan_bounds)
+
+        self.band_scan_button = QPushButton("开始扫描")
+        self.band_scan_button.setEnabled(False)
+        band_scan_layout.addWidget(self.band_scan_button)
+        self.band_scan_status = QLabel()
+        self.band_scan_status.setObjectName("InfoLabel")
+        self.band_scan_status.setWordWrap(True)
+        band_scan_layout.addWidget(self.band_scan_status)
+        self.band_scan_list = QListWidget()
+        self.band_scan_list.setMinimumHeight(74)
+        self.band_scan_list.setMaximumHeight(126)
+        self.band_scan_list.setAccessibleName("特征扫描结果")
+        self.band_scan_list.setToolTip("选择一条扫描结果，跳转到对应里程。")
+        self.band_scan_list.hide()
+        band_scan_layout.addWidget(self.band_scan_list)
+        self.band_scan_detail = QLabel()
+        self.band_scan_detail.setObjectName("InfoLabel")
+        self.band_scan_detail.setWordWrap(True)
+        band_scan_layout.addWidget(self.band_scan_detail)
+        side_layout.addWidget(band_scan_group)
+
         annotation_group = QGroupBox("人工标注（只标异常）")
         annotation_layout = QGridLayout(annotation_group)
         annotation_layout.setContentsMargins(8, 14, 8, 8)
@@ -2878,6 +3184,14 @@ class ReplayWindow(QMainWindow):
         self.annotation_scope_combo.addItem("仅右侧通道", "right")
         self.annotation_scope_combo.setEnabled(False)
         annotation_layout.addWidget(self.annotation_scope_combo, 2, 1, 1, 2)
+        self.annotation_scope_combo.hide()
+        self.annotation_scope_mode_combo = QComboBox()
+        self.annotation_scope_mode_combo.addItem("同时标注", "all")
+        self.annotation_scope_mode_combo.addItem("依据鼠标按键标注", "mouse")
+        self.annotation_scope_mode_combo.setToolTip("同时标注：左键框选左右通道；按键标注：左键标左通道，右键标右通道")
+        self.annotation_scope_mode_combo.currentIndexChanged.connect(self.on_annotation_scope_mode_changed)
+        annotation_layout.addWidget(self.annotation_scope_mode_combo, 2, 1, 1, 2)
+        self.annotation_mode_button.setToolTip("同时标注：左键拖动标注左右通道；依据鼠标按键标注：左键拖动标注左通道，右键拖动标注右通道")
 
         annotation_layout.addWidget(QLabel("方向"), 3, 0)
         self.annotation_direction_combo = QComboBox()
@@ -2954,6 +3268,22 @@ class ReplayWindow(QMainWindow):
         self.annotation_delete_button = QPushButton("删除选中标注")
         self.annotation_delete_button.setEnabled(False)
         annotation_layout.addWidget(self.annotation_delete_button, 13, 0, 1, 3)
+        self.annotation_delete_button.setToolTip("删除选中标注（Del）")
+        self.annotation_shortcut_hint.setText(self.annotation_shortcut_hint.text() + " · Del 删除")
+        mileage_group = QGroupBox("线路里程跳转")
+        mileage_layout = QVBoxLayout(mileage_group)
+        self.annotation_mileage_edit = QLineEdit()
+        self.annotation_mileage_edit.setPlaceholderText("1310+694 或 1310.694 km")
+        self.annotation_mileage_edit.installEventFilter(self)
+        self.mileage_editors.append(self.annotation_mileage_edit)
+        self.annotation_mileage_edit.textEdited.connect(lambda text: self.sync_mileage_text(text))
+        self.annotation_mileage_edit.returnPressed.connect(lambda: self.jump_to_line_mileage(self.annotation_mileage_edit))
+        mileage_layout.addWidget(self.annotation_mileage_edit)
+        mileage_layout.addWidget(self.make_mileage_wheels())
+        annotation_jump_button = QPushButton("线路跳转")
+        annotation_jump_button.clicked.connect(lambda: self.jump_to_line_mileage(self.annotation_mileage_edit))
+        mileage_layout.addWidget(annotation_jump_button)
+        annotation_layout.addWidget(mileage_group, 14, 0, 1, 3)
         side_layout.addWidget(annotation_group)
 
         info_group = QGroupBox("\u5f53\u524d\u7a97\u53e3\u4fe1\u606f")
@@ -3125,6 +3455,7 @@ class ReplayWindow(QMainWindow):
             "软件更新",
             "信号距离测量",
             "模型异常候选 / 频率提示",
+            "特征扫描",
             "人工标注（只标异常）",
             "当前窗口信息",
         )
@@ -3159,7 +3490,9 @@ class ReplayWindow(QMainWindow):
         page_specs = (
             ("回放", "播放、定位与当前窗口信息", (groups["回放控制"], groups["当前窗口信息"])),
             ("标注", "异常框选、编辑与标注跳转", (groups["人工标注（只标异常）"],)),
-            ("模型", "模型候选与频率提示", (groups["模型异常候选 / 频率提示"],)),
+            ("模型", "模型候选与特征扫描", (
+                groups["模型异常候选 / 频率提示"], groups["特征扫描"],
+            )),
             ("测量", "选取两个信号，测量沿线路距离", (groups["信号距离测量"],)),
             (
                 "设置",
@@ -3215,7 +3548,7 @@ class ReplayWindow(QMainWindow):
         activity_specs = (
             ("play-circle", "回放", "回放控制与当前窗口信息"),
             ("edit", "标注", "人工标注与复核"),
-            ("graph", "模型", "模型候选与频率提示"),
+            ("graph", "模型", "模型候选与焊缝、振动扫描"),
             ("arrow-both", "测量", "信号两点距离测量"),
             ("settings", "设置", "超声筛选、显示参数与同步校准"),
         )
@@ -3274,10 +3607,19 @@ class ReplayWindow(QMainWindow):
         self.model_source_check = QCheckBox("显示")
         self.model_source_check.setAccessibleName("显示模型结果文件")
         self.model_source_check.toggled.connect(self.model_result_check.setChecked)
+        self.band_scan_source_check = QCheckBox("显示")
+        self.band_scan_source_check.setChecked(True)
+        self.band_scan_source_check.setAccessibleName("显示特征扫描结果")
+        self.band_scan_source_check.toggled.connect(self.refresh_band_scan_markers)
         self.annotation_source_label = QLabel()
         self.model_source_label = QLabel()
-        for label in (self.annotation_source_label, self.model_source_label):
-            source_layout.addWidget(self.annotation_source_check if label is self.annotation_source_label else self.model_source_check)
+        self.band_scan_source_label = QLabel()
+        for checkbox, label in (
+            (self.annotation_source_check, self.annotation_source_label),
+            (self.model_source_check, self.model_source_label),
+            (self.band_scan_source_check, self.band_scan_source_label),
+        ):
+            source_layout.addWidget(checkbox)
             label.setTextFormat(Qt.PlainText)
             label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -3444,11 +3786,19 @@ class ReplayWindow(QMainWindow):
             lambda: self.jump_to_model_prediction(1)
         )
         self.model_result_reload_button.clicked.connect(
-            lambda: self.load_model_results()
+            lambda: self.load_model_results(self.model_result_path)
         )
         self.model_result_open_button.clicked.connect(
             self.choose_model_result_file
         )
+        self.band_scan_scope.currentIndexChanged.connect(
+            lambda: self.band_scan_bounds.setVisible(
+                self.band_scan_scope.currentData() == "custom"
+            )
+        )
+        self.band_scan_use_window_button.clicked.connect(self.set_band_scan_bounds_from_view)
+        self.band_scan_button.clicked.connect(self.toggle_band_scan)
+        self.band_scan_list.currentRowChanged.connect(self.select_band_scan_row)
         self.update_save_repository_button.clicked.connect(
             lambda: self.save_update_repository(show_success=True)
         )
@@ -3659,6 +4009,9 @@ class ReplayWindow(QMainWindow):
             self.model_result_next_button,
             self.model_result_reload_button,
             self.model_result_open_button,
+            self.band_scan_scope,
+            self.band_scan_bounds,
+            self.band_scan_button,
         )
 
     def _reset_for_dataset_load(self, dataset_name: str) -> None:
@@ -3715,6 +4068,10 @@ class ReplayWindow(QMainWindow):
         self.us_alignment_spin.blockSignals(True)
         self.us_alignment_spin.setValue(self.us_alignment_offset_m)
         self.us_alignment_spin.blockSignals(False)
+        saved_source = _read_json_config(self.config_path).get("mileage_display", "relative")
+        self.mileage_source_combo.blockSignals(True)
+        self.mileage_source_combo.setCurrentIndex(max(0, self.mileage_source_combo.findData(saved_source)))
+        self.mileage_source_combo.blockSignals(False)
         self.range_label.setText("范围：等待数据")
         self.data_label.setText(f"数据集：{dataset_name}\n等待加载")
         self.server_label.setText("状态：正在切换数据…")
@@ -3724,6 +4081,10 @@ class ReplayWindow(QMainWindow):
         self.annotation_selection_label.setText("选中区间：未选择")
         self.annotation_status_label.setText("正在读取当前数据的人工标注…")
         self.model_result_status_label.setText("正在读取模型结果…")
+        self.band_scan_status.clear()
+        self.ultrasound_overlay_rail.setCurrentIndex(0)
+        self.band_scan_status.setToolTip("")
+        self.set_band_scan_results(None)
         self.update_annotation_edit_ui()
         self.build_gate_buttons()
         self._set_data_controls_enabled(False)
@@ -3792,6 +4153,11 @@ class ReplayWindow(QMainWindow):
         self.server_label.setText(f"状态：已选择 {dataset_name}，正在切换…")
         self.health_label.setText("当前数据仍在加载，正在等待后台安全退出…")
         old_worker.request_stop()
+        if self.band_scan_worker is not None:
+            self.band_scan_worker.requestInterruption()
+        self.band_scan_scope.setEnabled(False)
+        self.band_scan_bounds.setEnabled(False)
+        self.band_scan_button.setEnabled(False)
         QTimer.singleShot(0, self._finish_dataset_load_when_stopped)
 
     def _finish_dataset_load_when_stopped(self) -> None:
@@ -3800,7 +4166,7 @@ class ReplayWindow(QMainWindow):
         pending = self._pending_dataset_load
         if old_worker is None or pending is None:
             return
-        if old_worker.isRunning():
+        if old_worker.isRunning() or self.band_scan_worker is not None:
             # Loading a large DAT set can take longer than a normal UI event.
             # Keep the window responsive and poll instead of destroying a live
             # QThread (which causes an immediate Qt process abort).
@@ -3879,6 +4245,8 @@ class ReplayWindow(QMainWindow):
         self.desired_x_start = clamp(-self.window_width / 2, self.data_start, self.max_start())
         self.view_x_start = self.desired_x_start
         self.start_spin.setValue(self.desired_x_start)
+        self.update_scan_range_limits()
+        self.set_band_scan_bounds_from_view()
 
         for widget in (
             self.play_button,
@@ -3923,6 +4291,9 @@ class ReplayWindow(QMainWindow):
             self.model_result_next_button,
             self.model_result_reload_button,
             self.model_result_open_button,
+            self.band_scan_scope,
+            self.band_scan_bounds,
+            self.band_scan_button,
         ):
             widget.setEnabled(True)
         self._set_joint_search_buttons_enabled(True)
@@ -3987,6 +4358,178 @@ class ReplayWindow(QMainWindow):
             f"模型结果文件（超声 / 漏磁图）\n{path or '未加载文件'}\n{status}"
             + (f"\n{self.model_result_error}" if self.model_result_error else "")
         )
+        path = self.band_scan_result_path
+        count = len(self.band_scan_predictions)
+        self.band_scan_source_check.setEnabled(count > 0)
+        status = f"{count:,} 条" if path is not None else "未扫描"
+        if count and not self.band_scan_source_check.isChecked():
+            status += " · 已隐藏"
+        self.band_scan_source_label.setText(
+            f"特征扫描：{path.name} · {status}" if path else f"特征扫描：{status}"
+        )
+        files = "\n".join(str(store.path) for store in self.band_scan_stores.values())
+        self.band_scan_source_label.setToolTip(f"特征扫描结果\n{files or '未生成文件'}\n{status}")
+
+    def refresh_band_scan_markers(self) -> None:
+        self.update_marker_sources()
+        self.us_plot.update()
+        self.mfl_plot.update()
+
+    def set_band_scan_results(self, store: Optional[ModelResultStore], source: str = "mfl") -> None:
+        self.band_scan_result_path = store.path if store is not None else None
+        if store is None:
+            self.band_scan_stores.clear()
+        else:
+            self.band_scan_stores[source] = store
+        self.band_scan_predictions = [item for saved in self.band_scan_stores.values() for item in saved.predictions]
+        self.band_scan_list.blockSignals(True)
+        self.band_scan_list.clear()
+        for saved in self.band_scan_stores.values():
+            for item in saved.predictions:
+                text = (f"{item['label_name']} · {item['x_start_m']:+.3f}~{item['x_end_m']:+.3f} m · "
+                        f"{self.prediction_scope_name(item)}")
+                if "us_track" not in item:
+                    text += f" · {item['source_row'].get('mfl_segment') or saved.default_segment}"
+                self.band_scan_list.addItem(text)
+        self.band_scan_list.blockSignals(False)
+        self.band_scan_list.setVisible(bool(self.band_scan_predictions))
+        self.band_scan_detail.clear()
+        self.refresh_band_scan_markers()
+
+    def select_band_scan_row(self, row: int, *, center: bool = True) -> None:
+        if 0 <= row < len(self.band_scan_predictions):
+            prediction = self.band_scan_predictions[row]
+            if self.band_scan_list.currentRow() != row:
+                self.band_scan_list.blockSignals(True)
+                self.band_scan_list.setCurrentRow(row)
+                self.band_scan_list.blockSignals(False)
+            self.band_scan_detail.setText(self.prediction_detail(prediction))
+            if center:
+                self.center_on((prediction["x_start_m"] + prediction["x_end_m"]) / 2.0)
+        else:
+            self.band_scan_detail.clear()
+        self.us_plot.update()
+        self.mfl_plot.update()
+
+    def reveal_band_scan_results(self) -> None:
+        if self.band_scan_list.isVisible():
+            self.tool_stack.currentWidget().ensureWidgetVisible(self.band_scan_list, 0, 4)
+
+    def set_band_scan_bounds_from_view(self) -> None:
+        start, end = self.view_range()
+        self.band_scan_start_spin.setValue(start)
+        self.band_scan_end_spin.setValue(end)
+
+    def update_scan_range_limits(self) -> None:
+        ultrasound_mode = self.band_scan_mode.currentData() == "ultrasound"
+        mode_name = "超声" if ultrasound_mode else "漏磁"
+        self.band_scan_scope.setItemText(self.band_scan_scope.findData("all"), f"整条{mode_name}数据")
+        service = self.worker.service
+        if ultrasound_mode and service is not None and service.us is not None:
+            start, end = service.us.relative_range()
+            limits = start + self.us_alignment_offset_m, end + self.us_alignment_offset_m
+        else:
+            mfl_range = self.manifest.get("range", {}).get("mfl", {}) if self.manifest else {}
+            limits = mfl_range.get("startM", self.data_start), mfl_range.get("endM", self.data_end)
+        for spin in (self.band_scan_start_spin, self.band_scan_end_spin):
+            spin.setRange(*limits)
+
+    def toggle_band_scan(self) -> None:
+        if self.band_scan_worker is not None:
+            self.band_scan_cancelled = True
+            self.band_scan_worker.requestInterruption()
+            self.band_scan_button.setEnabled(False)
+            self.band_scan_status.setText("正在停止扫描…")
+            return
+        service = self.worker.service
+        if service is None or self._stopping_worker is not None:
+            return
+        mode = self.band_scan_mode.currentData()
+        is_ultrasound = mode == "ultrasound"
+        if is_ultrasound and service.us is None:
+            self.band_scan_status.setText("请先加载超声数据。")
+            return
+        self.update_scan_range_limits()
+        scope = self.band_scan_scope.currentData()
+        replay_range = None
+        if scope == "window":
+            replay_range = self.view_range()
+        elif scope == "kilometer":
+            end = self.band_scan_end_spin.maximum() if is_ultrasound else self.data_end
+            replay_range = self.view_x_start, self.view_x_start + 1000.0
+            if min(replay_range[1], end) <= replay_range[0]:
+                self.band_scan_status.setText("当前起点超出扫描范围。")
+                return
+            replay_range = replay_range[0], min(replay_range[1], end)
+        elif scope == "custom":
+            replay_range = self.band_scan_start_spin.value(), self.band_scan_end_spin.value()
+            if replay_range[1] <= replay_range[0]:
+                self.band_scan_status.setText("终点须大于起点。")
+                self.band_scan_status.setToolTip("")
+                self.band_scan_end_spin.setFocus()
+                return
+        dataset_file_name = re.sub(r"[^\w-]", "_", self.dataset_name)[:40] or "当前数据"
+        output_path = (
+            APP_DIR / "outputs" / ("超声特征辨识" if is_ultrasound else "焊缝与振动辨识")
+            / f"{dataset_file_name}_候选_{time.time_ns()}.csv"
+        )
+        worker = BandScanWorker(service, output_path, replay_range, mode, self.us_alignment_offset_m)
+        self.band_scan_worker = worker
+        self.band_scan_cancelled = False
+        worker.progress.connect(self.on_band_scan_progress)
+        worker.ready.connect(self.on_band_scan_ready)
+        worker.failed.connect(self.on_band_scan_failed)
+        worker.finished.connect(self.on_band_scan_finished)
+        self.band_scan_scope.setEnabled(False)
+        self.band_scan_bounds.setEnabled(False)
+        self.band_scan_mode.setEnabled(False)
+        self.band_scan_button.setText("停止扫描")
+        self.band_scan_status.setToolTip("")
+        self.band_scan_status.setText("正在准备扫描…")
+        worker.start()
+
+    def on_band_scan_progress(self, message: str) -> None:
+        if not self.band_scan_cancelled and self._stopping_worker is None:
+            self.band_scan_status.setText(message)
+
+    def on_band_scan_ready(self, store: ModelResultStore) -> None:
+        if self.band_scan_cancelled or self._stopping_worker is not None:
+            return
+        worker = self.band_scan_worker
+        self.set_band_scan_results(store, "ultrasound" if worker is not None and worker.mode == "ultrasound" else "mfl")
+        range_text = ""
+        if worker is not None and worker.replay_range is not None:
+            start, end = worker.replay_range
+            range_text = f"（{start:,.3f} 至 {end:,.3f} m）"
+        if worker is not None and worker.mode == "ultrasound":
+            totals: dict[str, int] = {}
+            for item in store.predictions:
+                feature = item["source_row"]["feature"]
+                totals[feature] = totals.get(feature, 0) + 1
+            counts = " · ".join(f"{name} {totals.get(code, 0):,}" for code, (name, _) in ULTRASOUND_FEATURES.items())
+        else:
+            welds = sum(item["frequency_hint"] == "weld" for item in store.predictions)
+            counts = f"焊缝 {welds:,} 处 · 振动 {len(store.predictions) - welds:,} 处"
+        self.band_scan_status.setText(f"扫描完成{range_text}\n{counts}")
+        self.band_scan_status.setToolTip(str(store.path))
+        QTimer.singleShot(0, self.reveal_band_scan_results)
+
+    def on_band_scan_failed(self, message: str) -> None:
+        if not self.band_scan_cancelled and self._stopping_worker is None:
+            self.band_scan_status.setText(f"扫描失败：{message}")
+
+    def on_band_scan_finished(self) -> None:
+        worker, self.band_scan_worker = self.band_scan_worker, None
+        if worker is not None:
+            worker.deleteLater()
+        self.band_scan_button.setText("开始扫描")
+        self.band_scan_mode.setEnabled(True)
+        if self._stopping_worker is None:
+            self.band_scan_scope.setEnabled(True)
+            self.band_scan_bounds.setEnabled(True)
+            self.band_scan_button.setEnabled(True)
+            if self.band_scan_cancelled:
+                self.band_scan_status.setText("扫描已停止")
 
     def load_model_results(self, path: Optional[Path] = None) -> None:
         """Load model events without changing the human annotation store."""
@@ -3994,10 +4537,10 @@ class ReplayWindow(QMainWindow):
             return
         configured_path, default_segment = self.read_model_result_config()
         result_path = Path(path).resolve() if path is not None else configured_path
+        requested_visible = self.model_result_check.isChecked() or not self.model_predictions
         self.model_result_path = result_path
         self.model_predictions = []
         self.model_result_error = ""
-        requested_visible = bool(self.model_result_check.isChecked())
 
         if result_path is None:
             self.model_result_check.blockSignals(True)
@@ -4179,22 +4722,31 @@ class ReplayWindow(QMainWindow):
         self.us_plot.update()
         self.mfl_plot.update()
 
-    def model_prediction_at_x(
+    def visible_prediction_markers(self) -> Iterator[tuple[dict[str, Any], bool]]:
+        for prediction in self.model_result_targets():
+            yield prediction, False
+        if self.band_scan_source_check.isChecked():
+            for prediction in self.band_scan_predictions:
+                yield prediction, True
+
+    def marker_prediction_at_x(
         self,
         x_value: float,
-    ) -> Optional[dict[str, Any]]:
-        targets = self.model_result_targets()
-        if not targets:
-            return None
+        *,
+        plot_kind: str = "mfl",
+        ultrasound_track: Optional[int] = None,
+    ) -> Optional[tuple[dict[str, Any], bool]]:
         try:
             plot_width = max(1.0, float(self.mfl_plot.geometry_info()["plot_width"]))
             tolerance = max(0.002, self.window_width / plot_width * 3.0)
         except (AttributeError, TypeError, ValueError):
             tolerance = 0.01
         candidates = [
-            item
-            for item in targets
-            if float(item.get("x_start_m", 0.0)) - tolerance
+            (item, is_scan)
+            for item, is_scan in self.visible_prediction_markers()
+            if (ultrasound_track in self.prediction_ultrasound_tracks(item) if plot_kind == "ultrasound"
+                else "us_track" not in item)
+            and float(item.get("x_start_m", 0.0)) - tolerance
             <= float(x_value)
             <= float(item.get("x_end_m", 0.0)) + tolerance
         ]
@@ -4202,15 +4754,33 @@ class ReplayWindow(QMainWindow):
             return None
         return min(
             candidates,
-            key=lambda item: (
+            key=lambda marker: (
                 max(
                     0.0,
-                    float(item.get("x_end_m", 0.0))
-                    - float(item.get("x_start_m", 0.0)),
+                    float(marker[0]["x_end_m"]) - float(marker[0]["x_start_m"]),
                 ),
-                str(item.get("prediction_id", "")),
+                not marker[1],
+                str(marker[0].get("prediction_id", "")),
             ),
         )
+
+    def prediction_ultrasound_tracks(self, prediction: dict[str, Any]) -> tuple[int, ...]:
+        if "us_track" in prediction:
+            return (prediction["us_track"],)
+        if not self.ultrasound_mfl_overlay.isChecked():
+            return ()
+        scope = prediction.get("scope")
+        if scope not in {"left", "right"}:
+            return (1, 0)
+        upper_side = self.ultrasound_overlay_rail.currentData()
+        if upper_side in {"left", "right"}:
+            return (1,) if scope == upper_side else (0,)
+        service = self.worker.service
+        mapping = getattr(service, "config", {}).get("track_to_rail", {})
+        if not isinstance(mapping, dict):
+            return ()
+        tracks = tuple(track for track in (1, 0) if mapping.get(str(track)) == scope)
+        return tracks if len(tracks) == 1 else ()
 
     @staticmethod
     def model_scope_name(scope: str) -> str:
@@ -4220,9 +4790,19 @@ class ReplayWindow(QMainWindow):
             "all": "左右两侧",
         }.get(scope, scope or "左右两侧")
 
-    def model_prediction_detail(self, prediction: dict[str, Any]) -> str:
+    def prediction_scope_name(self, prediction: dict[str, Any]) -> str:
+        if "us_track" in prediction:
+            return "下股（Track 0）" if prediction["us_track"] == 0 else "上股（Track 1）"
+        row = prediction.get("source_row", {})
+        if row.get("method") == "ultrasound_mfl_diagonal_crack":
+            track = {"0": "下股（Track 0）", "1": "上股（Track 1）"}.get(str(row.get("us_track")), "超声股别未知")
+            side = row.get("rail")
+            return f"{track} / 漏磁{self.model_scope_name(side)}" if side in {"left", "right"} else track
+        return self.model_scope_name(str(prediction.get("scope", "all")))
+
+    def prediction_detail(self, prediction: dict[str, Any]) -> str:
         source_row = prediction.get("source_row", {})
-        scope = self.model_scope_name(str(prediction.get("scope", "all")))
+        scope = self.prediction_scope_name(prediction)
         start = float(prediction.get("x_start_m", 0.0))
         end = float(prediction.get("x_end_m", 0.0))
         detail = (
@@ -4231,7 +4811,17 @@ class ReplayWindow(QMainWindow):
             f"区间：{format_distance(start)} ~ {format_distance(end)}"
             f"（宽 {self.distance_text(end - start)}）"
         )
-        detail += f"\n异常分数：{float(prediction.get('score', 0.0)):.3f}"
+        method = source_row.get("method")
+        if "us_track" in prediction:
+            source = "DAT 原始通道码" if source_row.get("us_source_format") == "dat" else "缓存 GateNo"
+            groups = (("轨头70°", "head_gates"), ("轨腰", "waist_gates"),
+                      ("轨底45°", "foot_gates"), ("0°底波丢失", "loss_gates"))
+            channels = " · ".join(f"{label} {source_row[key]}" for label, key in groups if source_row.get(key))
+            return (f"{detail}\n{prediction.get('reason', '')}\n{source} · {channels}"
+                    f"\n排序分（非概率） {float(prediction.get('score', 0.0)):.3f}")
+        score_name = {"spatial_band_energy_ratio": "能量比得分",
+                      "ultrasound_mfl_diagonal_crack": "排序分（非概率）"}.get(method, "异常分数")
+        detail += f"\n{score_name}：{float(prediction.get('score', 0.0)):.3f}"
         record_text = (
             f"\nDAT record：{prediction.get('start_record', '—')}"
             f" ~ {prediction.get('end_record', '—')}"
@@ -4242,7 +4832,7 @@ class ReplayWindow(QMainWindow):
             frequency_name = str(
                 prediction.get("frequency_hint_name", frequency_hint)
             )
-            hint_kind = "形态提示" if source_row.get("method") in {"xz_opposition", "xz_template_match"} else "频率提示"
+            hint_kind = "形态提示" if method in {"xz_opposition", "xz_template_match", "ultrasound_mfl_diagonal_crack"} else "频率提示"
             detail += f"\n{hint_kind}（暂定）：{frequency_name}"
             if source_row.get("method") == "xz_template_match":
                 detail += (
@@ -4291,7 +4881,7 @@ class ReplayWindow(QMainWindow):
     ) -> None:
         self.model_result_selected_id = str(prediction.get("prediction_id", ""))
         self.model_result_detail_label.setText(
-            self.model_prediction_detail(prediction)
+            self.prediction_detail(prediction)
         )
         if center:
             self.center_on(
@@ -4392,12 +4982,8 @@ class ReplayWindow(QMainWindow):
         self.mfl_background_mode = mode if mode in MFL_THEMES else "dark"
         self.mfl_plot.update()
 
-    def on_marker_size_changed(self, _index: int) -> None:
-        size = self.marker_size_combo.value()
-        try:
-            self.ultrasound_marker_size = float(size)
-        except (TypeError, ValueError):
-            self.ultrasound_marker_size = 8.0
+    def on_marker_size_changed(self, value: int) -> None:
+        self.ultrasound_marker_size = value
         self.us_plot.update()
 
     def update_us_alignment_status(self) -> None:
@@ -4505,6 +5091,18 @@ class ReplayWindow(QMainWindow):
             f"已选择 {number} · {name}；按 Enter {action}异常标注。"
         )
 
+    def delete_annotation_shortcut(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QSpinBox, QDoubleSpinBox)):
+            return
+        if self.manifest and self.annotation_delete_button.isEnabled():
+            self.delete_selected_annotation()
+
+    def on_annotation_scope_mode_changed(self, _index: int) -> None:
+        if self.annotation_scope_mode_combo.currentData() == "all":
+            self.annotation_scope_combo.setCurrentIndex(0)
+        self.mfl_plot.update()
+
     def save_annotation_shortcut(self) -> None:
         """Save the current range when Enter is pressed in annotation mode."""
         if not self._annotation_shortcut_ready():
@@ -4526,7 +5124,7 @@ class ReplayWindow(QMainWindow):
             editing and self.manifest is not None
         )
 
-    def annotation_at_x(self, x_value: float) -> Optional[dict[str, Any]]:
+    def annotation_at_x(self, x_value: float, side: Optional[str] = None) -> Optional[dict[str, Any]]:
         if not self.annotation_layer_visible:
             return None
         """Return the narrowest saved annotation under the current x position."""
@@ -4539,6 +5137,8 @@ class ReplayWindow(QMainWindow):
         )
         candidates: list[tuple[float, dict[str, Any]]] = []
         for group in self.annotation_groups:
+            if side and group.get("rail_scope", "all") not in ("all", side):
+                continue
             group_range = self.annotation_group_range(group)
             if group_range is None:
                 continue
@@ -4575,6 +5175,9 @@ class ReplayWindow(QMainWindow):
             index = combo.findData(value)
             if index >= 0:
                 combo.setCurrentIndex(index)
+        self.annotation_scope_mode_combo.blockSignals(True)
+        self.annotation_scope_mode_combo.setCurrentIndex(0 if group.get("rail_scope", "all") == "all" else 1)
+        self.annotation_scope_mode_combo.blockSignals(False)
         row = next(
             (
                 index
@@ -4645,16 +5248,18 @@ class ReplayWindow(QMainWindow):
             return
         start, end = selected
         self.annotation_selection_label.setText(
-            "选中区间："
+            {"all": "左右通道", "left": "左通道", "right": "右通道"}.get(str(self.annotation_scope_combo.currentData()), "") + "选中区间："
             + self.format_annotation_coordinate(start)
             + "  →  "
             + self.format_annotation_coordinate(end)
             + f"（宽度 {max(0.0, end - start):.3f} m）"
         )
 
-    def begin_annotation_drag(self, x_value: float) -> None:
+    def begin_annotation_drag(self, x_value: float, side: str = "left") -> None:
         if not self.manifest or not self.annotation_mode:
             return
+        scope = side if self.annotation_scope_mode_combo.currentData() == "mouse" else "all"
+        self.annotation_scope_combo.setCurrentIndex(self.annotation_scope_combo.findData(scope))
         if not self.annotation_reselecting:
             self.annotation_edit_id = None
         self.annotation_reselecting = False
@@ -4996,14 +5601,7 @@ class ReplayWindow(QMainWindow):
             return
         group = self.annotation_groups[row_index]
         annotation_id = str(group.get("annotation_id", ""))
-        answer = QMessageBox.question(
-            self,
-            "删除异常标注",
-            f"确定删除 {annotation_id} 及其全部区段吗？",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
+        if not self.confirm_annotation_deletion(annotation_id):
             return
         try:
             if not self.annotation_store.delete_event(annotation_id):
@@ -5117,29 +5715,29 @@ class ReplayWindow(QMainWindow):
             self.draw_dimension(painter, geometry, start, end,
                                 geometry["top"] + geometry["plot_height"] + 36, color, "宽 ")
 
-    def draw_model_predictions(
+    def draw_prediction_markers(
         self,
         painter: QPainter,
         geometry: dict[str, float],
         plot_kind: str,
     ) -> None:
-        """Draw model intervals on both synchronized plots.
-
-        Model output is deliberately a separate visual layer.  It is useful
-        for review, but it must not look like a saved human truth label.
-        """
-        targets = self.model_result_targets()
-        if not targets:
-            return
+        """Draw model and scan intervals on both synchronized plots."""
         view_start, view_end = self.view_range()
         visible = [
-            item
-            for item in targets
-            if float(item.get("x_end_m", 0.0)) >= view_start
+            (item, is_scan)
+            for item, is_scan in self.visible_prediction_markers()
+            if (plot_kind != "mfl" or "us_track" not in item)
+            and float(item.get("x_end_m", 0.0)) >= view_start
             and float(item.get("x_start_m", 0.0)) <= view_end
         ]
         if not visible:
             return
+        scan_row = self.band_scan_list.currentRow()
+        scan_selection = (
+            self.band_scan_predictions[scan_row]
+            if 0 <= scan_row < len(self.band_scan_predictions)
+            else None
+        )
 
         plot_left = geometry["left"]
         plot_right = plot_left + geometry["plot_width"]
@@ -5147,22 +5745,28 @@ class ReplayWindow(QMainWindow):
         plot_bottom = plot_top + geometry["plot_height"]
         block_gap = min(24.0, max(16.0, geometry["plot_height"] * 0.06))
         block_height = max(1.0, (geometry["plot_height"] - block_gap) / 2.0)
+        us_bands = self.us_plot.track_bands(geometry) if plot_kind == "ultrasound" else {}
+        plot = self.us_plot if plot_kind == "ultrasound" else self.mfl_plot
+        echo_padding = self.us_plot.marker_size_for(geometry) / 2.0 + 1.0 if us_bands else 0.0
 
         painter.save()
         painter.setClipRect(
             QRectF(plot_left, plot_top, geometry["plot_width"], geometry["plot_height"])
         )
         painter.setFont(QFont("Segoe UI", 8))
-        for item in visible:
+        for item, is_scan in visible:
             try:
                 start = float(item.get("x_start_m", 0.0))
                 end = float(item.get("x_end_m", 0.0))
             except (TypeError, ValueError):
                 continue
-            x1 = self.mfl_plot.x_to_pixel(min(start, end), geometry)
-            x2 = self.mfl_plot.x_to_pixel(max(start, end), geometry)
-            left = max(plot_left, min(x1, x2))
-            right = min(plot_right, max(x1, x2))
+            x1 = plot.x_to_pixel(min(start, end), geometry)
+            x2 = plot.x_to_pixel(max(start, end), geometry)
+            feature = item.get("source_row", {}).get("feature")
+            is_hole = plot_kind == "ultrasound" and feature == "rail_hole"
+            x_padding = echo_padding if is_hole else 0.0
+            left = max(plot_left, min(x1, x2) - x_padding)
+            right = min(plot_right, max(x1, x2) + x_padding)
             if right < plot_left or left > plot_right:
                 continue
             width = max(1.0, right - left)
@@ -5170,42 +5774,65 @@ class ReplayWindow(QMainWindow):
             if plot_kind == "mfl":
                 scope = str(item.get("scope", "all"))
                 if scope == "left":
-                    top, bottom = plot_top, plot_top + block_height
+                    bands = [(plot_top, plot_top + block_height)]
                 elif scope == "right":
-                    top = plot_top + block_height + block_gap
-                    bottom = top + block_height
+                    bands = [(plot_top + block_height + block_gap, plot_bottom)]
                 else:
-                    top, bottom = plot_top, plot_bottom
+                    bands = [(plot_top, plot_bottom)]
             else:
-                top, bottom = plot_top, plot_bottom
+                bands = []
+                for track in self.prediction_ultrasound_tracks(item):
+                    if track not in us_bands:
+                        continue
+                    rail_top, height = us_bands[track]
+                    top, bottom = rail_top + 1.2, rail_top + height - 1.2
+                    if "us_track" in item and feature not in {"ultrasound_weld", "suspected_oblique_crack"}:
+                        top_fraction, bottom_fraction = sorted((
+                            clamp(item.get("depth_top_fraction", 0.0), 0.0, 1.0),
+                            clamp(item.get("depth_bottom_fraction", 1.0), 0.0, 1.0),
+                        ))
+                        top = max(top, rail_top + height * top_fraction - echo_padding)
+                        bottom = min(bottom, rail_top + height * bottom_fraction + echo_padding)
+                    if bottom > top:
+                        bands.append((top, bottom))
 
             color = QColor(str(item.get("color", "#FF66B3")))
             selected = (
-                str(item.get("prediction_id", ""))
-                == str(self.model_result_selected_id)
+                item is scan_selection if is_scan
+                else str(item.get("prediction_id", "")) == str(self.model_result_selected_id)
             )
+            line_style = Qt.DotLine if is_scan else Qt.DashLine
             fill = QColor(color)
             fill.setAlpha(48 if selected else 20)
             painter.setBrush(fill)
-            painter.setPen(
-                QPen(
-                    color,
-                    2.2 if selected else 1.0,
-                    Qt.SolidLine if selected else Qt.DashLine,
-                )
-            )
-            painter.drawRect(QRectF(left, top, width, max(1.0, bottom - top)))
-
-            if selected or (len(visible) <= 10 and width >= 42.0):
-                label = str(item.get("label_name", "模型异常候选"))
-                label_width = max(46.0, float(painter.fontMetrics().horizontalAdvance(label) + 6))
-                painter.setPen(color)
-                painter.drawText(
-                    QRectF(left + 2.0, top + 2.0, label_width, 15.0),
-                    Qt.AlignLeft | Qt.AlignTop,
-                    label,
-                )
+            pen = QPen(color, 2.2 if selected else 1.0, Qt.SolidLine if selected else line_style)
+            for top, bottom in bands:
+                painter.setPen(pen)
+                painter.drawRect(QRectF(left, top, width, bottom - top))
+                if selected or (len(visible) <= 10 and width >= 42.0):
+                    label = str(item.get("label_name", "模型异常候选"))
+                    label_width = max(46.0, float(painter.fontMetrics().horizontalAdvance(label) + 6))
+                    label_y = top + 2.0 if plot_kind == "mfl" else max(plot_top, min(top + 2.0, bottom - 15.0))
+                    painter.setPen(color)
+                    painter.drawText(QRectF(left + 2.0, label_y, label_width, 15.0),
+                                     Qt.AlignLeft | Qt.AlignTop, label)
         painter.restore()
+
+    @staticmethod
+    def annotation_scope_bounds(geometry: dict[str, float], scope: str) -> tuple[float, float]:
+        top = geometry["top"]
+        height = geometry["plot_height"]
+        gap = min(24.0, max(16.0, height * 0.06))
+        block = max(1.0, (height - gap) / 2)
+        if scope == "left":
+            return top, block
+        if scope == "right":
+            return top + block + gap, block
+        return top, height
+
+    @staticmethod
+    def annotation_side_at_y(y: float, geometry: dict[str, float]) -> str:
+        return "left" if y < geometry["top"] + geometry["plot_height"] / 2 else "right"
 
     def draw_saved_annotations(
         self,
@@ -5241,13 +5868,14 @@ class ReplayWindow(QMainWindow):
             fill.setAlpha(62 if selected else 34)
             painter.setPen(QPen(color, 2.2 if selected else 1.0, Qt.SolidLine))
             painter.setBrush(fill)
+            scope_top, scope_height = self.annotation_scope_bounds(geometry, str(group.get("rail_scope", "all")))
             painter.drawRect(
-                QRectF(left, geometry["top"], width, geometry["plot_height"])
+                QRectF(left, scope_top, width, scope_height)
             )
             if width >= 42.0:
                 painter.setPen(color)
                 painter.drawText(
-                    QRectF(left + 3.0, geometry["top"] + 2.0, width - 6.0, 15.0),
+                    QRectF(left + 3.0, scope_top + 2.0, width - 6.0, 15.0),
                     Qt.AlignLeft | Qt.AlignTop,
                     str(group.get("label_name", code)),
                 )
@@ -5282,17 +5910,18 @@ class ReplayWindow(QMainWindow):
         fill.setAlpha(35)
         painter.setBrush(fill)
         painter.setPen(QPen(color, 1.0, Qt.DashLine))
+        scope_top, scope_height = self.annotation_scope_bounds(geometry, str(self.annotation_scope_combo.currentData()))
         painter.drawRect(
-            QRectF(left, geometry["top"], width, geometry["plot_height"])
+            QRectF(left, scope_top, width, scope_height)
         )
         painter.setPen(QPen(color, 1.2, Qt.SolidLine))
         painter.drawLine(
-            QPointF(x_start, geometry["top"]),
-            QPointF(x_start, self.mfl_plot.height() - geometry["bottom"]),
+            QPointF(x_start, scope_top),
+            QPointF(x_start, scope_top + scope_height),
         )
         painter.drawLine(
-            QPointF(x_end, geometry["top"]),
-            QPointF(x_end, self.mfl_plot.height() - geometry["bottom"]),
+            QPointF(x_end, scope_top),
+            QPointF(x_end, scope_top + scope_height),
         )
         painter.restore()
 
@@ -5806,6 +6435,114 @@ class ReplayWindow(QMainWindow):
             button.setChecked(False)
         self.schedule_request()
 
+    def confirm_annotation_deletion(self, annotation_id: str) -> bool:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("删除标注")
+        dialog.setMinimumWidth(360)
+        dialog.setStyleSheet("""
+            QDialog { background: #161b22; color: #e6edf3; }
+            QLabel { color: #e6edf3; background: transparent; }
+            QPushButton { border: 1px solid #484f58; border-radius: 6px;
+                padding: 8px 18px; background: #21262d; color: #e6edf3; }
+            QPushButton:hover { background: #30363d; }
+            QPushButton#ConfirmDelete { background: #da3633; border-color: #f85149; color: white; }
+            QPushButton#ConfirmDelete:hover { background: #f85149; }
+        """)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        title = QLabel("删除这条标注？")
+        title.setStyleSheet("font-size: 18px; font-weight: 600;")
+        layout.addWidget(title)
+        detail = QLabel(f"标注 {annotation_id} 及其全部区段将被删除。")
+        detail.setWordWrap(True)
+        layout.addWidget(detail)
+        hint = QLabel("Enter 确认删除 · Esc 取消")
+        hint.setStyleSheet("color: #919ba5; font-size: 12px;")
+        layout.addWidget(hint)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton("取消")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(dialog.reject)
+        confirm = QPushButton("确认删除")
+        confirm.setObjectName("ConfirmDelete")
+        confirm.setDefault(True)
+        confirm.clicked.connect(dialog.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(confirm)
+        layout.addLayout(buttons)
+        confirm.setFocus()
+        return dialog.exec_() == QDialog.Accepted
+
+    def make_mileage_wheels(self) -> QWidget:
+        panel = QWidget()
+        layout = QHBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(1)
+        wheels = []
+        for index in range(7):
+            if index == 4:
+                layout.addWidget(QLabel("+"))
+            wheel = QSpinBox()
+            wheel.setRange(0, 9)
+            wheel.setWrapping(True)
+            wheel.setButtonSymbols(QSpinBox.NoButtons)
+            wheel.setAlignment(Qt.AlignCenter)
+            wheel.setMinimumWidth(28)
+            wheel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            wheel.installEventFilter(self)
+            wheel.lineEdit().installEventFilter(self)
+            wheel.valueChanged.connect(lambda _value, digits=wheels: self.sync_mileage_wheels(digits))
+            digit_panel = QWidget()
+            digit_layout = QVBoxLayout(digit_panel)
+            digit_layout.setContentsMargins(0, 0, 0, 0)
+            digit_layout.setSpacing(2)
+            for label, delta in (("▴", 1), ("▾", -1)):
+                button = QToolButton()
+                button.setText(label)
+                button.setToolTip("增加一位数字" if delta > 0 else "减少一位数字")
+                button.setAutoRepeat(True)
+                button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                button.setStyleSheet("QToolButton { padding: 0; min-height: 18px; border: 1px solid #566574; border-radius: 3px; }")
+                button.clicked.connect(lambda _checked=False, digit=wheel, step=delta: digit.stepBy(step))
+                if delta > 0:
+                    digit_layout.addWidget(button)
+                    digit_layout.addWidget(wheel)
+                else:
+                    digit_layout.addWidget(button)
+            layout.addWidget(digit_panel)
+            wheels.append(wheel)
+        self.mileage_wheel_sets.append(wheels)
+        panel.setToolTip("四位公里 + 三位米；点击每位数字上下的小按钮调整，0～9 循环；回车跳转")
+        return panel
+
+    def sync_mileage_text(self, text: str) -> None:
+        if self._syncing_mileage:
+            return
+        self._syncing_mileage = True
+        try:
+            for editor in self.mileage_editors:
+                if editor.text() != text:
+                    editor.setText(text)
+            try:
+                meters = self.parse_line_mileage(text)
+            except ValueError:
+                return
+            if 0 <= meters < 10_000_000:
+                digits = f"{min(9999999, int(math.floor(meters + 0.5))):07d}"
+                for wheels in self.mileage_wheel_sets:
+                    for wheel, digit in zip(wheels, digits):
+                        wheel.setValue(int(digit))
+        finally:
+            self._syncing_mileage = False
+
+    def sync_mileage_wheels(self, wheels: list[QSpinBox]) -> None:
+        if self._syncing_mileage or len(wheels) != 7:
+            return
+        digits = "".join(str(wheel.value()) for wheel in wheels)
+        self.sync_mileage_text(digits[:4] + "+" + digits[4:])
+
     @staticmethod
     def parse_line_mileage(text: str) -> float:
         """Return metres; bare decimal input is kilometres."""
@@ -5842,16 +6579,38 @@ class ReplayWindow(QMainWindow):
                 targets.append((segment["name"], x))
         return targets
 
-    def jump_to_line_mileage(self) -> None:
+    @staticmethod
+    def ultrasound_mileage_targets(manifest: dict[str, Any], meters: float) -> list[tuple[str, float]]:
+        anchors = manifest.get("ultrasound", {}).get("lineMileage", [])
+        positions = set()
+        for (x0, m0), (x1, m1) in zip(anchors, anchors[1:]):
+            if min(m0, m1) <= meters <= max(m0, m1):
+                x = x0 if m0 == m1 else x0 + (x1 - x0) * (meters - m0) / (m1 - m0)
+                positions.add(round(x, 8))
+        values = sorted(positions)
+        if len(values) == 1:
+            return [("超声 DAT", values[0])]
+        return [(f"超声 DAT 位置 {index}", x) for index, x in enumerate(values, 1)]
+
+    def jump_to_line_mileage(self, source: Any = None) -> None:
         if not self.manifest:
             return
         try:
-            meters = self.parse_line_mileage(self.line_mileage_edit.text())
+            editor = source if isinstance(source, QLineEdit) else self.line_mileage_edit
+            meters = self.parse_line_mileage(editor.text())
+            self.sync_mileage_text(editor.text())
         except ValueError as exc:
             QMessageBox.warning(self, "线路里程", str(exc))
             return
-        targets = self.line_mileage_targets(self.manifest, meters)
+        ultrasound_mileage = self.mileage_source_combo.currentData() == "ultrasound_dat"
+        targets = (
+            self.ultrasound_mileage_targets(self.manifest, meters)
+            if ultrasound_mileage else self.line_mileage_targets(self.manifest, meters)
+        )
         if not targets:
+            if ultrasound_mileage:
+                QMessageBox.information(self, "超声线路里程", "该里程不在超声 DAT 的里程标定范围内。")
+                return
             QMessageBox.information(self, "线路里程", "该里程不在已加载的线路里程范围内，或对应 EX 段缺少有效的 workparaminfo.dat。")
             return
         selected = 0
@@ -5862,15 +6621,31 @@ class ReplayWindow(QMainWindow):
                 return
             selected = labels.index(name)
         name, x = targets[selected]
+        if ultrasound_mileage and not self.manifest.get("ultrasound", {}).get("alignedByLineMileage"):
+            x += self.us_alignment_offset_m
         if self.playing:
             self.toggle_play()
-        self.mileage_source_combo.setCurrentIndex(1)
+        if not ultrasound_mileage:
+            self.mileage_source_combo.setCurrentIndex(1)
         self.center_on(x)
         self.set_cursor(x)
         self.statusBar().showMessage(f"已跳转 {name} 线路里程；定位精度取决于里程标定", 8000)
 
     def format_display_mileage(self, value: float) -> str:
         """Map a shared coordinate back to the containing DAT segment's index."""
+        if self.mileage_source_combo.currentData() == "ultrasound_dat" and self.manifest:
+            ultrasound = self.manifest.get("ultrasound", {})
+            if not ultrasound.get("alignedByLineMileage"):
+                value -= self.us_alignment_offset_m
+            anchors = ultrasound.get("lineMileage", [])
+            if not anchors or not anchors[0][0] <= value <= anchors[-1][0]:
+                return "无超声 DAT 里程"
+            index = bisect_left(anchors, [value])
+            x1, m1 = anchors[index]
+            if index == 0 or value == x1:
+                return ReplayWindow.format_line_meters(m1)
+            x0, m0 = anchors[index - 1]
+            return ReplayWindow.format_line_meters(m0 + (m1 - m0) * (value - x0) / (x1 - x0))
         if self.mileage_source_combo.currentData() != "dat" or not self.manifest:
             return format_distance(value)
         coordinate = self.manifest["coordinate"]
@@ -5886,11 +6661,15 @@ class ReplayWindow(QMainWindow):
                 delta_m = (units - segment["globalStartUnits"]) * scale
                 meters = float(mileage["startKm"]) * 1000 + int(mileage["directionSign"]) * delta_m
                 # Round before splitting so 999.9996 m carries into the next km.
-                millimeters = int(round(abs(meters) * 1000))
-                kilometers, remainder = divmod(millimeters, 1_000_000)
-                sign = "-" if meters < 0 and millimeters else ""
-                return f"{sign}{kilometers}+{remainder / 1000:07.3f}"
+                return ReplayWindow.format_line_meters(meters)
         return "无 DAT 里程"
+
+    @staticmethod
+    def format_line_meters(meters: float) -> str:
+        millimeters = int(round(abs(meters) * 1000))
+        kilometers, remainder = divmod(millimeters, 1_000_000)
+        sign = "-" if meters < 0 and millimeters else ""
+        return f"{sign}{kilometers}+{remainder / 1000:07.3f}"
 
     def on_mileage_source_changed(self, _index: int) -> None:
         config = _read_json_config(self.config_path)
@@ -6391,10 +7170,24 @@ class ReplayWindow(QMainWindow):
         self._set_operation_status(message)
 
     def eventFilter(self, watched: Any, event: Any) -> bool:
-        if watched is getattr(self, "line_mileage_edit", None) and event.type() == QEvent.ShortcutOverride:
+        wheels = [wheel for digits in getattr(self, "mileage_wheel_sets", []) for wheel in digits]
+        mileage_input = watched in getattr(self, "mileage_editors", []) or watched in wheels or any(watched is wheel.lineEdit() for wheel in wheels)
+        if mileage_input and event.type() == QEvent.Wheel:
+            event.accept()
+            return True
+        if mileage_input and event.type() == QEvent.ShortcutOverride:
             # Let the editor receive Enter, digits and cursor keys before
             # application-wide annotation/navigation shortcuts consume them.
             event.accept()
+            return True
+        if mileage_input and watched not in self.mileage_editors and event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            for digits in self.mileage_wheel_sets:
+                if any(watched is wheel or watched is wheel.lineEdit() for wheel in digits):
+                    for wheel in digits:
+                        wheel.interpretText()
+                    self.sync_mileage_wheels(digits)
+                    break
+            self.jump_to_line_mileage()
             return True
         return super().eventFilter(watched, event)
 
@@ -6446,6 +7239,9 @@ class ReplayWindow(QMainWindow):
                     return
         # Closing must not leave a live QThread behind; Qt aborts the process
         # if a worker is destroyed while its run() method is still active.
+        if self.band_scan_worker is not None:
+            self.band_scan_worker.requestInterruption()
+            self.band_scan_worker.wait()
         self.worker.stop(timeout=None)
         event.accept()
 

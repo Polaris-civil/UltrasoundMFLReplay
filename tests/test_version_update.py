@@ -9,6 +9,7 @@ import sys
 import subprocess
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,6 +21,55 @@ from model_result_store import ModelResultStore
 from server import MFLDataset
 import numpy as np
 from desktop_app import ReplayWindow, DataWorker
+
+
+def check_independent_scan_results(window, model_csv, model_store, scan_store):
+    window.worker.service = SimpleNamespace(mfl=model_store.mfl_dataset)
+    window.load_model_results(model_csv)
+    model_filter = window.model_result_filter_combo
+    model_filter.setCurrentIndex(model_filter.findData("left"))
+    prediction = window.model_predictions[0]
+    window.select_model_prediction(prediction)
+
+    window.on_band_scan_ready(scan_store)
+    assert window.model_result_path == model_csv
+    assert window.band_scan_result_path == scan_store.path
+    assert window.model_predictions[0] is prediction
+    assert window.model_result_selected_id == prediction["prediction_id"]
+    assert model_filter.currentData() == "left"
+    assert "model_results.csv" in window.model_source_label.text()
+    assert "frequency.csv" in window.band_scan_source_label.text()
+    assert window.band_scan_list.count() == 2
+    assert "焊缝候选" in window.band_scan_list.item(1).text()
+
+    with patch.object(window, "center_on") as center_on:
+        window.band_scan_list.setCurrentRow(1)
+        center_on.assert_called_once_with(15)
+    assert "焊缝候选" in window.band_scan_detail.text()
+    assert window.model_result_selected_id == prediction["prediction_id"]
+    assert len(list(window.visible_prediction_markers())) == 3
+    window.band_scan_source_check.setChecked(False)
+    assert list(window.visible_prediction_markers()) == [(prediction, False)]
+    assert window.band_scan_list.count() == 2
+    window.band_scan_source_check.setChecked(True)
+    window.model_source_check.setChecked(False)
+    assert list(window.visible_prediction_markers()) == [
+        (item, True) for item in scan_store.predictions
+    ]
+    window.model_source_check.setChecked(True)
+
+    window.load_model_results(model_csv)
+    assert window.band_scan_result_path == scan_store.path
+    assert window.band_scan_list.currentRow() == 1
+    window.band_scan_cancelled = True
+    window.on_band_scan_ready(model_store)
+    assert window.band_scan_result_path == scan_store.path
+    window.band_scan_cancelled = False
+    window._reset_for_dataset_load("other")
+    assert window.band_scan_result_path is None
+    assert window.band_scan_list.count() == 0
+    assert not window.band_scan_source_check.isEnabled()
+    window.worker.service = None
 
 
 def main():
@@ -76,7 +126,6 @@ def main():
         frequency_store = ModelResultStore(frequency_csv, mfl_dataset)
         assert {p["label_name"] for p in frequency_store.predictions} == {"焊缝候选", "振动干扰候选"}
         assert all(p["label"] == "model_anomaly" for p in frequency_store.predictions)
-        del frequency_store
         with frequency_csv.open('a', encoding='utf-8') as handle:
             handle.write('C,right,10,20,3,suspected_oblique_crack\n')
         crack_store = ModelResultStore(frequency_csv, mfl_dataset)
@@ -128,6 +177,7 @@ def main():
         window.mfl_plot.grab()
         if len(sys.argv) > 1 and sys.argv[1] != "--exe-check":
             window.grab().save(sys.argv[1])
+        check_independent_scan_results(window, model_csv, model_store, frequency_store)
         window.close()
         if "--exe-check" in sys.argv:
             distribution = Path(__file__).resolve().parents[1] / "portable-release"
@@ -140,8 +190,9 @@ def main():
             assert completed.returncode == 0, completed.returncode
             print("PASS: packaged EXE loads synthetic DAT and real ultrasound cache")
         del model_store
+        del frequency_store
         del mfl_dataset
-    print("PASS: five label types persist/update; model result mapping; cross-modal two-click measurement; mode isolation; plot rendering")
+    print("PASS: annotation persistence; model result mapping; measurement; plot rendering; independent scan results")
 
 
 if __name__ == "__main__":

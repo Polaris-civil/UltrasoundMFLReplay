@@ -293,6 +293,8 @@ class AnnotationStore:
                     "annotation_id": event_id,
                     "label": row.get("label", ""),
                     "label_name": row.get("label_name", ""),
+                    "rail_scope": row.get("rail_scope") or "all",
+                    "direction_scope": row.get("direction_scope") or "xz",
                     "selected_x_start_m": row.get("selected_x_start_m", ""),
                     "selected_x_end_m": row.get("selected_x_end_m", ""),
                     "created_at": row.get("created_at", ""),
