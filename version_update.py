@@ -21,7 +21,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 
 # Date-based release version with a numeric patch suffix for rebuilds.
-APP_VERSION = "2026.12.16.2"
+APP_VERSION = "2026.12.16.3"
 DEFAULT_GITHUB_REPOSITORY = "Polaris-civil/UltrasoundMFLReplay"
 UPDATE_ASSET_NAME = "UltrasoundMFLReplay-windows-x64.zip"
 GITHUB_API_VERSION = "2022-11-28"
@@ -46,6 +46,40 @@ def _version_key(value: str) -> tuple[int, ...]:
     return tuple(int(number) for number in numbers)
 
 
+def _release_from_web(repository: str, current_version: str) -> dict[str, Any]:
+    """Use GitHub's public latest-release redirect when the API quota is exhausted."""
+    base = f"https://github.com/{repository}/releases"
+    headers = {"User-Agent": f"UltrasoundMFLReplay-Updater/{current_version}"}
+    with urllib.request.urlopen(urllib.request.Request(f"{base}/latest", headers=headers),
+                                timeout=10) as response:
+        page = response.geturl()
+    match = re.fullmatch(re.escape(base) + r"/tag/(v?\d+(?:\.\d+)+)/?", page, re.I)
+    if not match:
+        raise UpdateError("未能确认该仓库的正式版本标签。")
+    tag = match.group(1)
+    release = {"tag_name": tag, "html_url": page, "body": f"更新说明请查看 GitHub 发布页：\n{page}"}
+    if _version_key(tag) <= _version_key(current_version):
+        return release
+
+    # Look up the exact ZIP and its digest together, never a checksum from another asset.
+    url = f"{base}/expanded_assets/{tag}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as response:
+        if response.geturl().lower() != url.lower():
+            raise UpdateError("无法确认更新包列表的来源。")
+        html = response.read(2 * 1024 * 1024).decode("utf-8")
+    path = f"/{repository}/releases/download/{tag}/{UPDATE_ASSET_NAME}"
+    for row in re.findall(r"<li\b[^>]*>(.*?)</li>", html, re.S | re.I):
+        if not re.search(r'\bhref="' + re.escape(path) + '"', row, re.I):
+            continue
+        digest = re.search(r"\bsha256:[0-9a-f]{64}\b", row, re.I)
+        if not digest:
+            raise UpdateError("无法取得更新包的 SHA-256 校验值，已停止自动更新。")
+        release["assets"] = [{"name": UPDATE_ASSET_NAME, "digest": digest.group(),
+                              "browser_download_url": "https://github.com" + path}]
+        return release
+    raise UpdateError(f"发布页未找到 {UPDATE_ASSET_NAME}。")
+
+
 def check_latest_release(repository: str, current_version: str) -> dict[str, Any]:
     repository = validate_repository(repository)
     url = f"https://api.github.com/repos/{repository}/releases/latest"
@@ -63,9 +97,16 @@ def check_latest_release(repository: str, current_version: str) -> dict[str, Any
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise UpdateError("仓库不存在，或还没有发布正式 Release。") from exc
-        if exc.code == 403:
-            raise UpdateError("GitHub 暂时限制了更新查询，请稍后再试。") from exc
-        raise UpdateError(f"GitHub 查询失败（HTTP {exc.code}）。") from exc
+        if exc.code not in (403, 429):
+            raise UpdateError(f"GitHub 查询失败（HTTP {exc.code}）。") from exc
+        exc.close()
+        try:
+            release = _release_from_web(repository, current_version)
+        except (OSError, UnicodeError, UpdateError) as web_error:
+            raise UpdateError(
+                f"GitHub 接口查询受限（HTTP {exc.code}），发布页查询也未完成。\n"
+                f"{web_error}\n可手动检查更新：https://github.com/{repository}/releases/latest"
+            ) from web_error
     except urllib.error.URLError as exc:
         raise UpdateError(f"无法连接 GitHub：{exc.reason}") from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
